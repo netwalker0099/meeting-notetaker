@@ -1,0 +1,26 @@
+# Postgres for Meeting Notetaker (opt-in storage; see web/README.md "Storage (Postgres)").
+#   docker compose -f web/db/docker-compose.yml --env-file web/db/.env up -d
+# Credentials come from web/db/.env (git-ignored; copy .env.example). Listens on loopback only.
+name: notetaker
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: notetaker-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: notetaker
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in web/db/.env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in web/db/.env}
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - notetaker-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d notetaker"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  notetaker-pgdata:
+    name: notetaker-pgdata

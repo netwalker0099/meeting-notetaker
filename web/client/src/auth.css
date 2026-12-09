@@ -1,0 +1,17 @@
+/* Sign-in screen and the nav's signed-in slot (Auth.tsx). Same tokens and idiom as styles.css. */
+
+.signin { min-height: 100%; display: grid; place-items: center; padding: 24px 16px; background: var(--page); }
+.signin-card {
+  width: min(380px, 100%); display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center;
+  padding: 34px 28px 26px; background: var(--surface); border: 1px solid var(--border); border-radius: 22px; box-shadow: var(--shadow);
+}
+.signin-card .brand { display: flex; align-items: center; gap: 9px; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+.signin-card .brand .mark { width: 12px; height: 12px; border-radius: 50%; background: var(--acc); box-shadow: 0 0 0 4px var(--acc-soft); }
+.signin-lede { margin: 0 0 6px; color: var(--ink-2); font-size: 13.5px; }
+.signin-btn { width: 100%; padding: 10px 18px; font-size: 14px; gap: 10px; }
+.signin-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--acc-soft); }
+.signin-card .err { margin: 0; }
+.signin-card .small { margin: 2px 0 0; }
+
+.auth-user { display: inline-flex; align-items: center; gap: 8px; }
+.auth-name { color: var(--ink-2); font-weight: 500; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

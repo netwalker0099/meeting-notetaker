@@ -1,0 +1,77 @@
+/* Admin tab: "Sign-in and Microsoft 365 setup" (SetupPanel.tsx), in the idiom of styles.css:
+   tile, eyebrow heading, pill chips, mono values; theme tokens only, so it follows the dark
+   default and the light theme. */
+
+.setup-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.setup-head-text { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.setup-head-actions { display: flex; gap: 8px; flex-shrink: 0; }
+.tile .setup-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 13px; color: var(--ink-2); }
+.setup-summary strong { color: var(--ink); font-weight: 600; }
+.setup-url { color: var(--ink); font-size: 12.5px; overflow-wrap: anywhere; }
+
+.setup-steps { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; }
+.setup-step { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 12px; padding: 12px 4px; border-top: 1px solid var(--line); }
+.setup-step:first-child { border-top-color: transparent; }
+.setup-step.next { background: color-mix(in srgb, var(--acc) 5%, transparent); border-radius: 14px; border-top-color: transparent; padding-left: 10px; padding-right: 10px; }
+.setup-step.next + .setup-step { border-top-color: transparent; }
+
+.setup-dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 5px; background: var(--line-2); }
+.setup-dot.good { background: var(--good); }
+.setup-dot.red { background: var(--red); box-shadow: 0 0 0 4px var(--acc-soft); }
+.setup-dot.amber { background: var(--amber); }
+.setup-dot.mute { background: transparent; border: 2px solid var(--line-2); width: 10px; height: 10px; box-sizing: border-box; }
+
+.setup-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.setup-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.setup-title { font-weight: 600; color: var(--ink); font-size: 14px; }
+.tile .setup-detail { font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; }
+
+.setup-how { font-size: 13px; margin-top: 2px; }
+.setup-how > summary { cursor: pointer; color: var(--mute); font-size: 12.5px; font-weight: 500; width: fit-content; list-style: none; display: inline-flex; align-items: center; gap: 6px; }
+.setup-how > summary::-webkit-details-marker { display: none; }
+.setup-how > summary::before { content: ""; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform 0.15s; }
+.setup-how[open] > summary::before { transform: rotate(45deg); }
+.setup-how > summary:hover { color: var(--ink); }
+.setup-how > summary:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--acc-soft); border-radius: 6px; }
+
+.setup-guide { margin-top: 8px; padding: 12px 16px 12px 14px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--line); color: var(--ink-2); }
+.setup-guide ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 9px; }
+.setup-guide ol ol { margin-top: 8px; list-style: lower-alpha; gap: 7px; }
+.setup-guide li { line-height: 1.55; }
+.setup-guide li::marker { color: var(--mute); font-family: var(--mono); font-size: 12px; }
+.setup-guide strong { color: var(--ink); font-weight: 600; }
+.setup-guide code, .setup-foot code { font-family: var(--mono); font-size: 12px; color: var(--ink); background: var(--chip); padding: 1px 6px; border-radius: 6px; overflow-wrap: anywhere; }
+
+.setup-val { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; vertical-align: middle; }
+.setup-val code { overflow-wrap: anywhere; }
+.setup-copy {
+  border: 0; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 500; background: var(--chip); color: var(--mute); flex-shrink: 0;
+  transition: background 0.15s, color 0.15s;
+}
+.setup-copy:hover { background: var(--chip-2); color: var(--ink); }
+.setup-copy:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--acc-soft); }
+
+.setup-cmd { position: relative; margin-top: 6px; }
+.setup-cmd pre {
+  margin: 0; padding: 10px 70px 10px 12px; border-radius: 10px; background: var(--page); border: 1px solid var(--line);
+  font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.setup-cmd .setup-copy { position: absolute; top: 7px; right: 7px; }
+
+.setup-env { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 8px 0 2px; align-items: center; }
+.setup-env > div { display: contents; }
+.setup-env dt, .setup-env dd { margin: 0; }
+.setup-env dd { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+.setup-perms { list-style: none; margin: 6px 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.setup-perms li { display: inline-flex; align-items: center; gap: 6px; }
+
+.setup-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.setup-checked { margin-left: auto; }
+
+@media (max-width: 900px) {
+  .setup-head { flex-direction: column; }
+  .setup-env { grid-template-columns: minmax(0, 1fr); }
+  .setup-env dd { margin-bottom: 6px; }
+  .setup-checked { margin-left: 0; }
+}

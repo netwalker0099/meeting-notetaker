@@ -1,0 +1,38 @@
+/* Glossary tab (GlossaryView.tsx) in the idiom of styles.css: tiles, pill inputs and
+   chips, uppercase eyebrow headings, mono counts. */
+
+.gloss-lead { margin: 6px 0 14px; font-size: 13.5px; color: var(--ink-2); max-width: 68ch; line-height: 1.5; }
+
+.gloss-form { display: grid; grid-template-columns: minmax(140px, 1fr) minmax(200px, 2fr) 140px; gap: 10px 12px; align-items: end; }
+.gloss-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.gloss-field > span { font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mute); padding-left: 14px; }
+.gloss-field .input { width: 100%; }
+.gloss-field select.input { padding-right: 28px; }
+.gloss-form .gloss-field.gloss-wide:last-of-type { grid-column: 1 / span 2; }
+.gloss-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
+.gloss-table-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.gloss-filter { width: 220px; max-width: 100%; padding: 6px 12px; }
+.gloss-scroll { overflow-x: auto; margin: 0 -4px; padding: 0 4px; }
+.gloss-table { min-width: 720px; }
+.gloss-table th, .gloss-table td { padding-right: 14px; vertical-align: middle; }
+.gloss-table td .chip { margin: 2px 4px 2px 0; }
+.gloss-canon { font-weight: 600; color: var(--ink); white-space: nowrap; }
+.gloss-note { color: var(--ink-2); max-width: 32ch; }
+.gloss-table td.small { overflow-wrap: anywhere; }
+.gloss-table tr.gloss-editing td { background: var(--row-hover); }
+.gloss-row-actions { text-align: right; white-space: nowrap; }
+.gloss-row-actions button { padding: 5px 12px; font-size: 12.5px; margin-left: 6px; }
+
+.gloss-empty { padding: 18px 0 6px; }
+.gloss-empty p { margin: 0 0 4px; }
+
+.gloss-try { width: 100%; margin-top: 10px; }
+.gloss-preview { margin: 10px 0 0; padding: 0 14px; font-size: 14px; color: var(--ink); min-height: 1.4em; overflow-wrap: anywhere; }
+
+@media (max-width: 720px) {
+  .gloss-form { grid-template-columns: 1fr; }
+  .gloss-form .gloss-field.gloss-wide:last-of-type { grid-column: auto; }
+  .gloss-actions { justify-content: stretch; }
+  .gloss-actions .btn { flex: 1; }
+}

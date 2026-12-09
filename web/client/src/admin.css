@@ -1,0 +1,78 @@
+/* Admin tab (AdminView.tsx) and the meeting header's owner control, in the idiom of
+   styles.css: 22px tiles, pill chips and buttons, mono numerals, the accent for "on". */
+
+.admin-head-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.admin-config { font-size: 13px; margin-top: 6px !important; }
+.admin-config strong { color: var(--ink); font-weight: 600; }
+.admin-sync { display: flex; align-items: center; gap: 10px; margin: 0; text-align: right; }
+.admin-sync .small { color: var(--ink-2); }
+
+.admin-add { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 4px; }
+.admin-add .input { width: 220px; padding: 6px 12px; }
+
+.tile h2 .count { color: var(--ink-2); margin-left: 4px; font-family: var(--mono); font-weight: 500; letter-spacing: 0; }
+.admin-table-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.admin-filter { width: 240px; max-width: 100%; padding: 6px 12px; }
+.admin-scroll { overflow-x: auto; margin: 0 -4px; padding: 0 4px; }
+.admin-users { min-width: 860px; }
+.admin-users th, .admin-users td { padding-right: 14px; vertical-align: middle; }
+.admin-users td .chip { margin: 2px 4px 2px 0; }
+.admin-users tr.admin-open td { background: var(--row-hover); }
+
+.admin-person { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.admin-name { font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.admin-email { overflow-wrap: anywhere; }
+
+.admin-toggles { display: inline-flex; gap: 4px; padding: 3px; border-radius: 999px; background: var(--chip); }
+.admin-toggle {
+  border: 0; padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 500; background: transparent; color: var(--mute);
+  transition: background 0.15s, color 0.15s;
+}
+.admin-toggle:hover:not(:disabled) { color: var(--ink); }
+.admin-toggle.on { background: color-mix(in srgb, var(--acc) 18%, var(--surface)); color: var(--ink); }
+.admin-toggle:disabled { cursor: not-allowed; opacity: 0.6; }
+.admin-toggle:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--acc-soft); }
+
+.admin-actions { text-align: right; white-space: nowrap; }
+.admin-actions .btn { padding: 5px 12px; font-size: 12.5px; }
+
+.admin-editor-row > td { border-top: 0 !important; padding: 0 0 12px !important; background: var(--row-hover); }
+.admin-editor { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; margin: 0 8px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--line); }
+.admin-editor p { margin: 0; }
+.admin-picks { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 2px 12px; }
+.admin-picks label { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 10px; cursor: pointer; font-size: 13px; min-width: 0; }
+.admin-picks label:hover { background: var(--row-hover); }
+.admin-picks label > span:nth-child(2) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.admin-picks label .small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.admin-picks input[type="checkbox"] { accent-color: var(--acc); }
+.admin-editor-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.admin-editor-foot .input { flex: 1 1 260px; padding: 6px 12px; }
+.admin-spacer { flex: 1; }
+
+.admin-unowned { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.admin-unowned li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 4px; border-top: 1px solid var(--line); }
+.admin-unowned li:first-child { border-top-color: transparent; }
+
+.owner-picker { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.owner-picker .input { width: 230px; padding: 5px 12px; font-size: 13px; }
+.owner-picker .btn { padding: 5px 12px; font-size: 12.5px; }
+.owner-line { display: inline-flex; align-items: center; gap: 6px; }
+.owner-change { padding: 3px 10px; font-size: 12px; }
+
+@media (max-width: 900px) {
+  .admin-head-row { flex-direction: column; }
+  .admin-sync { text-align: left; flex-wrap: wrap; }
+  .admin-table-head { flex-direction: column; align-items: stretch; }
+  .admin-filter { width: 100%; }
+  .admin-unowned li { flex-direction: column; align-items: flex-start; }
+}
+
+/* Inactive people (gone from Entra) and the read-only org chart tree. */
+.admin-users tr.admin-inactive .admin-name { color: var(--ink-2); }
+.admin-name .chip { margin-left: 6px; }
+.org-tree, .org-tree ul { list-style: none; margin: 0; padding: 0; }
+.org-tree { margin-top: 8px; max-height: 520px; overflow: auto; }
+.org-tree ul { margin-left: 10px; padding-left: 14px; border-left: 1px solid var(--line); }
+.org-node { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 5px 4px; border-radius: 10px; font-size: 13px; }
+.org-node:hover { background: var(--row-hover); }
+.org-node .chip { margin: 0; }
