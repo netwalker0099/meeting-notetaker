@@ -1,0 +1,106 @@
+diff --git a/core/meetings/modules/mixed-pipeline/src/track-namer.smoke.test.ts b/core/meetings/modules/mixed-pipeline/src/track-namer.smoke.test.ts
+index b4bc606..4b13932 100644
+--- a/core/meetings/modules/mixed-pipeline/src/track-namer.smoke.test.ts
++++ b/core/meetings/modules/mixed-pipeline/src/track-namer.smoke.test.ts
+@@ -651,6 +651,39 @@ check('identity suffix normalization keeps its existing semantics without a back
+     n.nameFor('2') === 'Bo', `${n.nameFor('2')} — ${JSON.stringify(n.stats().evidence)}`);
+ }
+ 
++// ── A monologue is evidence while it is happening ───────────────────────────────────────────────
++// The transport sends one activation edge and then nothing until the source falls silent. The
++// sweep lags by settleMs and runs on every audio frame, so it passes over the whole monologue
++// BEFORE the deactivation edge arrives: a span that only became "real" at its end credited the
++// track with the last settle window of a two-minute turn and nothing else, and the dominant speaker
++// of an 18-person meeting (579 s audible over 20 turns, one tile lit throughout) stayed a letter.
++{
++  const n = namer({ settleMs: 3000 });
++  n.setTrackActive('627', true, 0);
++  // The tile re-asserts every 2 s and blinks dark for half a second every 10 s, as a real Teams
++  // tile does when it re-renders — each blink closes one evidence episode while the source stays
++  // audible. Evidence is credited per completed episode, so an unbroken lit span would commit
++  // nothing until it ended; the span, not the episode accounting, is what this check is about.
++  for (let t = 0; t < 130_000; t += 2000) {
++    n.recordHint('Ana', t + 1000);
++    if (t % 10_000 === 8000) n.recordHint('Ana', t + 1500, true);
++  }
++  for (let t = 250; t <= 30_000; t += 250) n.tick(t);                        // still speaking at 30 s
++  check('a source still audible is credited as the sweep passes — named mid-monologue',
++    n.nameFor('627') === 'Ana', JSON.stringify(n.stats()));
++  const ev = n.stats().evidence['627']?.Ana ?? 0;
++  check('…with the whole span so far as support, not the last settle window',
++    ev >= 20_000, `${ev}ms`);
++  // Longer than the retention window (120 s), and still open: the span must survive pruning, or
++  // the last ten seconds of the turn pair with nobody.
++  for (let t = 30_250; t <= 130_000; t += 250) n.tick(t);
++  n.setTrackActive('627', false, 130_000);
++  for (let t = 130_250; t <= 135_000; t += 250) n.tick(t);
++  const all = n.stats().evidence['627']?.Ana ?? 0;
++  check('an open span outlives the retention window until its deactivation edge closes it',
++    all >= 110_000 && n.nameFor('627') === 'Ana', `${all}ms`);
++}
++
+ // ── Teams' canonical-identity floor ─────────────────────────────────────────────────────────────
+ {
+   const n = namer({ requireCanonicalDisplayName: true });
+diff --git a/core/meetings/modules/mixed-pipeline/src/track-namer.ts b/core/meetings/modules/mixed-pipeline/src/track-namer.ts
+index 42a78b7..633ebb1 100644
+--- a/core/meetings/modules/mixed-pipeline/src/track-namer.ts
++++ b/core/meetings/modules/mixed-pipeline/src/track-namer.ts
+@@ -248,7 +248,10 @@ export interface TrackNamerObservation {
+   tMs: number;
+ }
+ 
+-interface Interval { start: number; end: number; kind?: NameEvidenceKind }
++/** `open` marks a track span whose source is still audible: the transport reports only the two
++ *  edges of a contribution, so until the deactivation arrives the span has no end and covers every
++ *  instant from `start` onward. Its `end` is meaningless while open. */
++interface Interval { start: number; end: number; kind?: NameEvidenceKind; open?: boolean }
+ 
+ const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+ /** A, B, … Z, AA, AB, … — stable, and never a name. */
+@@ -375,10 +378,16 @@ export class TrackNamer {
+     const spans = this.span(this.trackSpans, trackId);
+     const last = spans[spans.length - 1];
+     if (active) {
+-      if (last && last.end >= tMs) { last.end = Math.max(last.end, tMs); return; }   // already open
+-      spans.push({ start: tMs, end: tMs });
++      if (last?.open) return;                                                        // already open
++      if (last && last.end >= tMs) { last.end = Math.max(last.end, tMs); return; }   // re-opened on its edge
++      // The transport sends the activation edge once and says nothing while the source keeps
++      // contributing. The span stays OPEN until the deactivation edge closes it, and the sweep reads
++      // an open span as covering every instant since its start — otherwise a source audible for a
++      // whole monologue would count only for the last settle window before it fell silent.
++      spans.push({ start: tMs, end: tMs, open: true });
+       return;
+     }
++    if (last?.open) { last.end = Math.max(last.start, tMs); delete last.open; return; }
+     if (last && last.end <= tMs) last.end = tMs;
+   }
+ 
+@@ -766,7 +775,7 @@ export class TrackNamer {
+     const edges = new Set<number>([horizon]);
+     const consider = (iv: Interval): void => {
+       if (iv.start > this.upTo && iv.start <= horizon) edges.add(iv.start);
+-      if (iv.end > this.upTo && iv.end <= horizon) edges.add(iv.end);
++      if (!iv.open && iv.end > this.upTo && iv.end <= horizon) edges.add(iv.end);
+     };
+     for (const list of this.trackSpans.values()) for (const iv of list) consider(iv);
+     for (const list of this.nameSpans.values()) for (const iv of list) consider(iv);
+@@ -785,7 +794,7 @@ export class TrackNamer {
+     const mid = (a + b) / 2;
+     let track: string | null = null; let tracks = 0;
+     for (const [id, list] of this.trackSpans) {
+-      for (const iv of list) if (iv.start <= mid && mid < iv.end) { tracks++; track = id; break; }
++      for (const iv of list) if (iv.start <= mid && (iv.open || mid < iv.end)) { tracks++; track = id; break; }
+       if (tracks > 1) break;
+     }
+     let name: string | null = null; let names = 0; let kind: NameEvidenceKind = 'dom';
+@@ -1085,7 +1094,7 @@ export class TrackNamer {
+   private prune(before: number): void {
+     if (before <= 0) return;
+     for (const [k, list] of this.trackSpans) {
+-      const keep = list.filter((iv) => iv.end >= before);
++      const keep = list.filter((iv) => iv.open || iv.end >= before);
+       if (keep.length !== list.length) this.trackSpans.set(k, keep);
+     }
+     for (const [k, list] of this.nameSpans) {

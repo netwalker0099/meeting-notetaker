@@ -1,0 +1,2943 @@
+diff --git a/core/meetings/modules/mixed-pipeline/TEAMS_CSRC_CONTESTED_TRANSCRIPTS.md b/core/meetings/modules/mixed-pipeline/TEAMS_CSRC_CONTESTED_TRANSCRIPTS.md
+index 5a58613..0ba0a55 100644
+--- a/core/meetings/modules/mixed-pipeline/TEAMS_CSRC_CONTESTED_TRANSCRIPTS.md
++++ b/core/meetings/modules/mixed-pipeline/TEAMS_CSRC_CONTESTED_TRANSCRIPTS.md
+@@ -141,3 +141,126 @@ interface TeamsContestedAcousticResolution {
+ 
+ Until those gates pass, contested words remain duplicated with verbatim text and an internal
+ unresolved-pair signal. That is the only safe current behavior.
++
++## Implementation (notetaker bot)
++
++Branch `notetaker-bot`, on top of the window-cadence and empty-room patches. It
++implements the session-local centroid resolver above in a reduced, conservative form. Without the
++`speaker` option (or with the kill switch) the Teams pipeline behaves exactly as described above.
++
++### What was built
++
++| Piece | File | Role |
++| --- | --- | --- |
++| Audio retention | `src/teams-pcm-retention.ts` | Ring of routed mixed PCM keyed by `tsMs`, one copy per frame across lanes, late backfill inserted in order; `slice()` is `null` unless fully covered. 90 s by default. |
++| Resolver | `src/teams-speaker-centroids.ts` | `TeamsSoloRouteTracker` (solo intervals), `TeamsSpeakerResolver` (enrollment, decision, counters). Pure logic; embedder and clock injected. |
++| Pipeline | `src/teams-csrc-gmeet-pipeline.ts` | Option `speaker`; feeds ring and tracker from the routed-frame path, schedules one resolution per new contest, applies the decision, `health().speaker`. |
++| Detector | `src/teams-contested-word-marker.ts` | The contest also carries each row's phrase word-time span (`leftPhraseMs`/`rightPhraseMs`); `teamsSharedRoutedIntervals` is exported. Detection itself is unchanged. |
++| Embed client | `modules/whisper/src/speaker-embed-client.ts` | FLAC multipart `file` to `POST /v1/speaker/embeddings` with the STT bearer token; parses `{embeddings:[[…]]}`. |
++| Bot wiring | `services/bot/src/config.ts`, `pipeline.ts`, `Dockerfile` | Builds the client and passes `speaker` to the Teams lane. |
++
++The embedding service is the Mac STT shim's endpoint (a sherpa-onnx speaker model); it is not part
++of this repository.
++
++### Reference windows (enrollment)
++
++A frame is solo evidence for CSRC *c* only when *c* was the only CSRC it was routed to, live (never
++onset lookback or backfill). Each solo run loses 250 ms at both ends, and ±`flickerHoldMs` (default
++1.5 s) around every transport edge of any other CSRC, including flickers the channelizer
++suppressed. Frames are judged only after `lookbackMs + flickerHoldMs + guard + 0.5 s`, when no late
++backfill or edge can still change them. From the remaining intervals:
++
++- a closed interval of 1.5–4 s is one window; longer ones are cut into 2.5 s windows and the first
++  voiced one is used. Voiced: at least 60 % of its 100 ms blocks are above the GMeet buffer's
++  silence floor (RMS 0.0025);
++- at most one window per solo run (turn), never within 2 s of a kept window, never overlapping a
++  contested interval (a contest noted later evicts any window inside it);
++- at most one embedding request per CSRC per 3 s; up to 12 windows per CSRC;
++- after each admission the window with the lowest leave-one-out cosine to the mean of the others is
++  dropped while it is below 0.35 (or while the bank holds more than 12). The centroid (L2-normalised
++  mean) is ready at 3 or more cohesive windows from distinct turns, or already at 2 when those two
++  agree strongly (mutual cosine ≥ 0.6); two weakly agreeing windows wait for a third. One status
++  line, `[teams-speaker] centroid ready csrc=… windows=… rule=early|full elapsedSec=…`, marks when a
++  lane first becomes usable, timed from that CSRC's first routed audio;
++- a resolved contest's audio (when at least 1.5 s long and not within 2 s of a kept window) is also
++  added to the **winner's** bank, through the same cohesion check. Such a window is not evicted by
++  later contests over the same audio, and an abstained contest never enrolls anything.
++
++Centroids and retained audio are memory-only and cleared on `dispose()`.
++
++### Decision
++
++For a new contest (or one whose rows or words changed), the audio is the longest piece of the
++shared routed span inside both rows, trimmed to the union of the two rows' phrase word-time spans.
++It must be at least 0.8 s long. It is embedded once and compared by cosine with both centroids. A
++winner needs the best similarity ≥ 0.45 **and** a margin ≥ 0.12 over the other; a clip shorter than
++1.2 s needs similarity ≥ 0.5 and margin ≥ 0.18, so very short clips decide only when the voices are
++clearly apart.
++
++The winner's row is never touched. The loser loses only the contested token range (other words
++kept, whitespace collapsed) and is re-published under the same `segmentId` as `completed: true`; if
++no word remains it is retracted through the existing empty-draft path (`text: ''`,
++`completed: false` → `sink.retract`). The decision is remembered: when the lane later re-publishes
++the loser (a second confirmation pass, a timeout-promoted extension) the same words are removed
++again before publication. Resolution is single-flight per contest, and a decision that lands after
++either row was retracted or its contest changed is dropped.
++
++### Abstain rules (both rows stay exactly as today)
++
++| Reason | When |
++| --- | --- |
++| `no-centroid` | either CSRC has no ready centroid (for example it never spoke alone for 1.5 s) |
++| `too-short` | contested audio shorter than 0.8 s after trimming to the phrase |
++| `ring-miss` | the audio is no longer (or not fully) retained |
++| `low-sim` | best similarity below 0.45, or below 0.5 for a clip under 1.2 s (true crosstalk embeds far from both voices) |
++| `low-margin` | margin below 0.12, or below 0.18 for a clip under 1.2 s (voices that embed alike, one person on two devices) |
++| `embed-error` | timeout, network, HTTP error or malformed answer (counted in `embedErrors`) |
++| `disabled` | the service answered 404 or 503 once: the resolver is off for the rest of the call, with one warning |
++
++Telemetry: `health().speaker = {enabled, lanesEnrolled, enrollWindows, enrollEmbeds, enrollRejected,
++contests, resolved, abstained, retracted, trimmed, dropped, embedErrors, enrollFromContest}`, plus one
++`[teams-speaker] {…}` log line per decision (contest key, segment ids, CSRCs, similarities, margin,
++audio interval, action), also recorded as a `teams-speaker` observation. Never transcript text.
++
++### Configuration
++
++The resolver needs no environment. It is on whenever the bot transcribes against a deployment STT
++(`transcriptionServiceUrl` set, owner not `customer`), and every threshold defaults in code.
++
++| Variable | Default | Meaning |
++| --- | --- | --- |
++| `VEXA_SPEAKER_EMBED` | on | `0`, `false` or `off` disables (kill switch) |
++| `VEXA_SPEAKER_EMBED_URL` | STT origin + `/v1/speaker/embeddings` | endpoint override |
++| `VEXA_SPEAKER_RETAIN_SEC` | 90 | retained routed audio (10–600) |
++| `VEXA_SPEAKER_ENROLL_MIN_SEC` | 1.5 | shortest reference window (1–4); long stretches are cut at max(this, 2.5 s) |
++| `VEXA_SPEAKER_ENROLL_INTERVAL_SEC` | 3 | at most one enrollment embed per CSRC per this many seconds (0–60) |
++| `VEXA_SPEAKER_ENROLL_WINDOWS` | 3 | windows from distinct turns before a centroid is ready (2–12) |
++| `VEXA_SPEAKER_ENROLL_MIN_COHESION` | 0.35 | leave-one-out cosine floor |
++| `VEXA_SPEAKER_ENROLL_EARLY_COHESION` | 0.6 | two windows agreeing at least this much are ready early (above 1 disables) |
++| `VEXA_SPEAKER_MIN_CONTEST_SEC` | 0.8 | shortest contested clip that is embedded (0.5–5) |
++| `VEXA_SPEAKER_MIN_SIM` | 0.45 | winner's similarity floor (0.5 for clips under 1.2 s) |
++| `VEXA_SPEAKER_MIN_MARGIN` | 0.12 | winner minus runner-up |
++| `VEXA_SPEAKER_SHORT_MIN_MARGIN` | 0.18 | margin floor for clips under 1.2 s |
++
++Invalid values are logged and the default kept. The stock runtime forwards only an allowlist of env
++vars into bot containers (`core/runtime/src/runtime_kernel/profiles.py`) and none of these is on it,
++so a compose `.env` value never reaches the bot. The bot `Dockerfile` therefore bakes these
++variables with the default values: changing one, the kill switch included, means rebuilding the
++image. Live tuning without a rebuild needs the runtime allowlist extended upstream.
++
++### Deliberate differences from the plan above
++
++- No speaker-change or overlap segmentation inside the contested envelope: crosstalk is expected to
++  embed far from both centroids and abstain on the similarity floor.
++- No dispersion-calibrated margin: the margin is a fixed threshold.
++- The decision is applied to the transcript (trim or retract of the loser), not only recorded; the
++  evaluation-only notation (`markTeamsWordContests`) is unchanged.
++- Customer-owned STT endpoints are never sent embedding requests.
++- A resolved contest's audio feeds the winner's reference bank (the plan above forbids
++  embedding-selected windows). It was added after the first live call, where the first centroid
++  took 14.4 minutes; the cohesion check still gates every such window.
++
++Verified with unit tests and a synthetic tone embedder (`teams-pcm-retention.test.ts`,
++`teams-speaker-centroids.test.ts`, `teams-speaker-pipeline.test.ts`, `speaker-embed-client.test.ts`,
++`services/bot/src/speaker-embed-wiring.test.ts`). Not yet verified: real speaker-model embeddings,
++the thresholds on real Teams audio, latency against the shim, and a live call.
+diff --git a/core/meetings/modules/mixed-pipeline/package.json b/core/meetings/modules/mixed-pipeline/package.json
+index e9584ce..08563e0 100644
+--- a/core/meetings/modules/mixed-pipeline/package.json
++++ b/core/meetings/modules/mixed-pipeline/package.json
+@@ -16,7 +16,7 @@
+   ],
+   "scripts": {
+     "build": "tsc && rm -rf dist/hallucinations && cp -R src/hallucinations dist/hallucinations",
+-    "test": "node eval-ui/safe-resource-url.test.mjs && node eval-ui/teams-contested-word-detector.test.mjs && node eval-ui/teams-csrc-timeline.test.mjs && node eval-ui/teams-csrc-live-transcript.test.mjs && node eval-ui/server.test.mjs && tsx src/teams-contested-word-marker.test.ts && tsx src/teams-csrc-channelizer.test.ts && tsx src/teams-csrc-gmeet-pipeline.test.ts && tsx src/teams-stt-outage.test.ts && tsx src/confirm-loop.golden.test.ts && tsx src/pending-stability.test.ts && tsx src/naming.smoke.test.ts && tsx src/claim.smoke.test.ts && tsx src/priority.smoke.test.ts && tsx src/concurrency.smoke.test.ts && tsx src/flicker.smoke.test.ts && tsx src/hint-evidence.smoke.test.ts && tsx src/hint-outcome.smoke.test.ts && tsx src/ending-context.smoke.test.ts && tsx src/short-ui-switch.smoke.test.ts && tsx src/reattribute.smoke.test.ts && tsx src/claim-contested.smoke.test.ts && tsx src/never-lose-tail.test.ts && tsx src/deaf-lane.test.ts && tsx src/missing-window.test.ts && tsx src/gap-reclaim.test.ts && tsx src/onnx-threads.test.ts && tsx src/hallucination-gate.test.ts && tsx src/hallucinations-are-subset.test.ts && tsx src/turn-source.smoke.test.ts && tsx src/track-namer.smoke.test.ts && tsx src/source-name-correlator.test.ts && tsx src/csrc-spine.smoke.test.ts && tsx src/virtual-time-equivalence.test.ts && tsx src/text-only-stt.smoke.test.ts",
++    "test": "node eval-ui/safe-resource-url.test.mjs && node eval-ui/teams-contested-word-detector.test.mjs && node eval-ui/teams-csrc-timeline.test.mjs && node eval-ui/teams-csrc-live-transcript.test.mjs && node eval-ui/server.test.mjs && tsx src/teams-contested-word-marker.test.ts && tsx src/teams-csrc-channelizer.test.ts && tsx src/teams-csrc-gmeet-pipeline.test.ts && tsx src/teams-pcm-retention.test.ts && tsx src/teams-speaker-centroids.test.ts && tsx src/teams-speaker-pipeline.test.ts && tsx src/teams-stt-outage.test.ts && tsx src/confirm-loop.golden.test.ts && tsx src/pending-stability.test.ts && tsx src/naming.smoke.test.ts && tsx src/claim.smoke.test.ts && tsx src/priority.smoke.test.ts && tsx src/concurrency.smoke.test.ts && tsx src/flicker.smoke.test.ts && tsx src/hint-evidence.smoke.test.ts && tsx src/hint-outcome.smoke.test.ts && tsx src/ending-context.smoke.test.ts && tsx src/short-ui-switch.smoke.test.ts && tsx src/reattribute.smoke.test.ts && tsx src/claim-contested.smoke.test.ts && tsx src/never-lose-tail.test.ts && tsx src/deaf-lane.test.ts && tsx src/missing-window.test.ts && tsx src/gap-reclaim.test.ts && tsx src/onnx-threads.test.ts && tsx src/hallucination-gate.test.ts && tsx src/hallucinations-are-subset.test.ts && tsx src/turn-source.smoke.test.ts && tsx src/track-namer.smoke.test.ts && tsx src/source-name-correlator.test.ts && tsx src/csrc-spine.smoke.test.ts && tsx src/virtual-time-equivalence.test.ts && tsx src/text-only-stt.smoke.test.ts",
+     "check:isolation": "node scripts/check-isolation.js"
+   },
+   "dependencies": {
+diff --git a/core/meetings/modules/mixed-pipeline/src/index.ts b/core/meetings/modules/mixed-pipeline/src/index.ts
+index 8e70b99..a003297 100644
+--- a/core/meetings/modules/mixed-pipeline/src/index.ts
++++ b/core/meetings/modules/mixed-pipeline/src/index.ts
+@@ -9,8 +9,10 @@
+  *     ─► TrackNamer (earned CSRC→display-name binding)
+  *     ─► transcript.v1
+  *
+- * There is no Pyannote/model inference, diarization, clustering, embedding, or voiceprint in the
+- * Teams path. Zoom/Jitsi retain the legacy path below until their own migrations are proven:
++ * There is no Pyannote/model inference, diarization or clustering in the Teams path. The optional
++ * speaker resolver (TeamsSpeakerResolver) embeds only to decide a detected duplicate phrase between
++ * two CSRC lanes against session-local centroids; it never names, cuts or routes audio.
++ * Zoom/Jitsi retain the legacy path below until their own migrations are proven:
+  *
+  *   mixed-capture.v1 (audio + hints + transport edges) ─► ChunkedTranscriber
+  *        ├─ TurnSource               WHERE the turn edges come from:
+@@ -48,8 +50,18 @@ export type {
+   TeamsCsrcChannelizerOptions,
+   TeamsCsrcVirtualFrame,
+ } from './teams-csrc-channelizer.js';
+-export { spanFitsCsrcOwnership, TeamsCsrcGmeetPipeline } from './teams-csrc-gmeet-pipeline.js';
+-export { detectTeamsWordContest, markTeamsWordContests } from './teams-contested-word-marker.js';
++export { removeTeamsTokenRange, spanFitsCsrcOwnership, TeamsCsrcGmeetPipeline } from './teams-csrc-gmeet-pipeline.js';
++export { detectTeamsWordContest, markTeamsWordContests, teamsSharedRoutedIntervals } from './teams-contested-word-marker.js';
++export { TeamsPcmRetention } from './teams-pcm-retention.js';
++export type { TeamsPcmRetentionOptions } from './teams-pcm-retention.js';
++export {
++  cosine, isSpeakerEmbedUnavailable, l2normalize, TeamsSoloRouteTracker, TeamsSpeakerResolver,
++} from './teams-speaker-centroids.js';
++export type {
++  TeamsEnrollOutcome, TeamsInterval, TeamsPcmSource, TeamsSoloInterval, TeamsSoloRouteTrackerOptions,
++  TeamsSpeakerAbstainReason, TeamsSpeakerDecision, TeamsSpeakerHealth, TeamsSpeakerResolveRequest,
++  TeamsSpeakerResolverOptions,
++} from './teams-speaker-centroids.js';
+ export type {
+   TeamsContestConfig,
+   TeamsContestRow,
+@@ -62,6 +74,8 @@ export type {
+   TeamsCsrcGmeetPipelineHealth,
+   TeamsCsrcGmeetPipelineOptions,
+   TeamsCsrcTranscriptSegment,
++  TeamsCsrcSpeakerOptions,
++  TeamsSpeakerDecisionEvent,
+ } from './teams-csrc-gmeet-pipeline.js';
+ export { hallucinationRule } from './hallucination-gate.js';
+ export type { HallucinationRule, SuppressedSegment } from './hallucination-gate.js';
+diff --git a/core/meetings/modules/mixed-pipeline/src/teams-contested-word-marker.ts b/core/meetings/modules/mixed-pipeline/src/teams-contested-word-marker.ts
+index ca9c054..b7b1a0c 100644
+--- a/core/meetings/modules/mixed-pipeline/src/teams-contested-word-marker.ts
++++ b/core/meetings/modules/mixed-pipeline/src/teams-contested-word-marker.ts
+@@ -34,6 +34,9 @@ export interface TeamsWordContest {
+   contestedText: string;
+   sharedRoutedMs: number;
+   medianWordDeltaMs: number;
++  /** Consensus word-time span of the contested phrase on each row (epoch ms). */
++  leftPhraseMs?: { startMs: number; endMs: number };
++  rightPhraseMs?: { startMs: number; endMs: number };
+ }
+ 
+ export interface TeamsContestConfig {
+@@ -171,25 +174,38 @@ function mergedIntervals(spans: TeamsRoutedSpan[], csrc: number): Array<{ start:
+   return merged;
+ }
+ 
+-function sharedRoutedMs(
++/** The intervals inside [floor, ceiling] where both CSRCs were routed the same mixed audio. */
++export function teamsSharedRoutedIntervals(
+   spans: TeamsRoutedSpan[],
+   leftCsrc: number,
+   rightCsrc: number,
+   floor: number,
+   ceiling: number,
+-): number {
++): Array<{ startMs: number; endMs: number }> {
+   const left = mergedIntervals(spans, leftCsrc);
+   const right = mergedIntervals(spans, rightCsrc);
+   let leftIndex = 0;
+   let rightIndex = 0;
+-  let total = 0;
++  const shared: Array<{ startMs: number; endMs: number }> = [];
+   while (leftIndex < left.length && rightIndex < right.length) {
+-    total += Math.max(0, Math.min(left[leftIndex].end, right[rightIndex].end, ceiling)
+-      - Math.max(left[leftIndex].start, right[rightIndex].start, floor));
++    const startMs = Math.max(left[leftIndex].start, right[rightIndex].start, floor);
++    const endMs = Math.min(left[leftIndex].end, right[rightIndex].end, ceiling);
++    if (endMs > startMs) shared.push({ startMs, endMs });
+     if (left[leftIndex].end < right[rightIndex].end) leftIndex++;
+     else rightIndex++;
+   }
+-  return total;
++  return shared;
++}
++
++function sharedRoutedMs(
++  spans: TeamsRoutedSpan[],
++  leftCsrc: number,
++  rightCsrc: number,
++  floor: number,
++  ceiling: number,
++): number {
++  return teamsSharedRoutedIntervals(spans, leftCsrc, rightCsrc, floor, ceiling)
++    .reduce((total, interval) => total + interval.endMs - interval.startMs, 0);
+ }
+ 
+ export function detectTeamsWordContest(
+@@ -237,8 +253,9 @@ export function detectTeamsWordContest(
+   }
+   const medianWordDeltaMs = median(deltas);
+   if (deltas.length < match.length || medianWordDeltaMs > config.maxMedianWordDeltaMs) return null;
+-  if (!phraseInterval(leftTrace, match.leftStart, match.length)
+-      || !phraseInterval(rightTrace, match.rightStart, match.length)) return null;
++  const leftPhrase = phraseInterval(leftTrace, match.leftStart, match.length);
++  const rightPhrase = phraseInterval(rightTrace, match.rightStart, match.length);
++  if (!leftPhrase || !rightPhrase) return null;
+ 
+   return {
+     leftSegmentId: left.segmentId,
+@@ -251,6 +268,8 @@ export function detectTeamsWordContest(
+     contestedText,
+     sharedRoutedMs: Math.round(routedMs),
+     medianWordDeltaMs: Math.round(medianWordDeltaMs),
++    leftPhraseMs: { startMs: Math.round(leftPhrase.startMs), endMs: Math.round(leftPhrase.endMs) },
++    rightPhraseMs: { startMs: Math.round(rightPhrase.startMs), endMs: Math.round(rightPhrase.endMs) },
+   };
+ }
+ 
+diff --git a/core/meetings/modules/mixed-pipeline/src/teams-csrc-gmeet-pipeline.ts b/core/meetings/modules/mixed-pipeline/src/teams-csrc-gmeet-pipeline.ts
+index 1949508..64c9230 100644
+--- a/core/meetings/modules/mixed-pipeline/src/teams-csrc-gmeet-pipeline.ts
++++ b/core/meetings/modules/mixed-pipeline/src/teams-csrc-gmeet-pipeline.ts
+@@ -7,6 +7,8 @@ import type { TranscriptionResult } from '@vexa/transcribe-whisper';
+ import { teamsWindowHallucinationRule } from './hallucination-gate.js';
+ import {
+   detectTeamsWordContest,
++  teamsSharedRoutedIntervals,
++  tokenizeTeamsContestText,
+   type TeamsContestSubmission,
+   type TeamsRoutedSpan,
+   type TeamsWordContest,
+@@ -19,6 +21,15 @@ import {
+ import type { TransportEvent } from './turn-source.js';
+ import type { MissingRange } from './chunked-transcriber.js';
+ import { TrackNamer } from './track-namer.js';
++import { TeamsPcmRetention } from './teams-pcm-retention.js';
++import {
++  TeamsSoloRouteTracker,
++  TeamsSpeakerResolver,
++  type TeamsSpeakerDecision,
++  type TeamsSpeakerHealth,
++  type TeamsSpeakerResolverOptions,
++  type TeamsSoloInterval,
++} from './teams-speaker-centroids.js';
+ 
+ export interface TeamsCsrcTranscriptSegment {
+   csrc: number;
+@@ -33,6 +44,41 @@ export interface TeamsCsrcTranscriptSegment {
+   language?: string;
+ }
+ 
++/** One line per speaker decision: ids, CSRCs, similarities and the action — never transcript text. */
++export interface TeamsSpeakerDecisionEvent {
++  contestKey: string;
++  leftSegmentId: string;
++  rightSegmentId: string;
++  leftCsrc: number;
++  rightCsrc: number;
++  decision: TeamsSpeakerDecision['decision'];
++  reason: TeamsSpeakerDecision['reason'];
++  winnerCsrc?: number;
++  loserCsrc?: number;
++  loserSegmentId?: string;
++  sims: Record<number, number | null>;
++  margin?: number;
++  audioStartMs?: number;
++  audioEndMs?: number;
++  /** What happened to the loser's row: trimmed, retracted, nothing (abstain), or dropped because
++   *  either row changed or vanished while the embedding was in flight. */
++  action: 'trimmed' | 'retracted' | 'none' | 'dropped';
++}
++
++/** Session-local voice-centroid resolver for contested phrases (TEAMS_CSRC_CONTESTED_TRANSCRIPTS.md). */
++export interface TeamsCsrcSpeakerOptions extends Omit<TeamsSpeakerResolverOptions, 'silenceRms'> {
++  /** Seconds of routed mixed PCM retained for contest resolution. Default 90. */
++  retainSec?: number;
++  /** Guard around every other CSRC's transport edge when cutting solo windows. Default flickerHoldMs. */
++  edgeGuardMs?: number;
++  /** Trim of each solo run's own edges. Default 250. */
++  runEdgeTrimMs?: number;
++  /** Voiced-window floor. Default: the GMeet buffer's silence floor. */
++  silenceRms?: number;
++  /** Called once per decision; absent → one `[teams-speaker] {json}` line through `log`. */
++  onDecision?: (event: TeamsSpeakerDecisionEvent) => void;
++}
++
+ export interface TeamsCsrcGmeetPipelineOptions {
+   transcribe: (
+     pcm: Float32Array,
+@@ -74,6 +120,8 @@ export interface TeamsCsrcGmeetPipelineOptions {
+   /** After dispose begins, failed requests are retried back to back until this deadline (ms); then
+    *  the window is given up and the loss is reported through onError. Default 120000. */
+   finalPassMs?: number;
++  /** Acoustic resolver for contested phrases. Absent → contests are only counted (both rows stay). */
++  speaker?: TeamsCsrcSpeakerOptions;
+ }
+ 
+ export interface TeamsCsrcGmeetPipelineHealth extends TeamsCsrcChannelizerHealth {
+@@ -85,6 +133,8 @@ export interface TeamsCsrcGmeetPipelineHealth extends TeamsCsrcChannelizerHealth
+   rejectedOwnership: number;
+   timeoutPromotions: number;
+   contestedPairs: number;
++  /** Present only when the speaker resolver is configured. */
++  speaker?: TeamsSpeakerHealth;
+ }
+ 
+ export interface CsrcOwnershipInterval { startMs: number; endMs?: number }
+@@ -128,6 +178,44 @@ interface TrackState {
+   lastAudioMs: number;
+ }
+ 
++interface SpeakerState {
++  resolver: TeamsSpeakerResolver;
++  ring: TeamsPcmRetention;
++  tracker: TeamsSoloRouteTracker;
++  onDecision: (event: TeamsSpeakerDecisionEvent) => void;
++  jobs: Set<Promise<void>>;
++  inflight: Set<string>;
++  /** Rows decided against: segmentId → the winner's words to keep removing from it. */
++  losers: Map<string, { winnerSegmentId: string; phrase: string[]; tokenStart: number }>;
++  /** A closed solo interval offered while its lane's previous embed was in flight, re-offered once. */
++  retry: Map<number, TeamsSoloInterval>;
++  /** Contest key → signature of the last contest scheduled for resolution. */
++  attempted: Map<string, string>;
++}
++
++/** Order-independent identity of one contest's evidence: which rows, which words. */
++function contestSignature(contest: TeamsWordContest): string {
++  const sides = [
++    `${contest.leftSegmentId}@${contest.leftTokenStart}`,
++    `${contest.rightSegmentId}@${contest.rightTokenStart}`,
++  ].sort();
++  return `${sides.join('|')}#${contest.tokenLength}:${contest.contestedText.toLocaleLowerCase()}`;
++}
++
++/** Remove one token range from a row's text; '' when no word remains, null when the range is gone. */
++export function removeTeamsTokenRange(text: string, tokenStart: number, tokenLength: number): string | null {
++  const tokens = tokenizeTeamsContestText(text);
++  const first = tokens[tokenStart];
++  const last = tokens[tokenStart + tokenLength - 1];
++  if (!first || !last || tokenLength < 1) return null;
++  const remaining = `${text.slice(0, first.start)} ${text.slice(last.end)}`
++    .replace(/\s+/g, ' ')
++    .replace(/\s+([,.;:!?])/g, '$1')
++    .replace(/^[\s,.;:!?]+/, '')
++    .trim();
++  return tokenizeTeamsContestText(remaining).length ? remaining : '';
++}
++
+ interface PendingDraft {
+   sourceKey: string;
+   segmentId: string;
+@@ -147,9 +235,11 @@ interface PendingDraft {
+  * empirical property, never claimed as acoustic source separation.
+  *
+  * Time-and-word duplicates across simultaneously active CSRC lanes are detected post-confirm for
+- * telemetry. Both rows remain, their public text stays verbatim, and no winner is inferred. The
+- * shared GMeet-compatible buffer is unchanged; the deferred embedding resolver is documented in
+- * ../TEAMS_CSRC_CONTESTED_TRANSCRIPTS.md.
++ * telemetry. Without the `speaker` option both rows remain verbatim and no winner is inferred. With
++ * it, a session-local voice-centroid resolver may decide a contest acoustically: the winner's row
++ * is untouched and the loser loses only the contested words (or is retracted when nothing else
++ * remains); every gate failure abstains and leaves both rows as they were. The shared
++ * GMeet-compatible buffer is unchanged. See ../TEAMS_CSRC_CONTESTED_TRANSCRIPTS.md.
+  */
+ export class TeamsCsrcGmeetPipeline {
+   private readonly manager: GmeetCompatibleBuffer;
+@@ -181,6 +271,7 @@ export class TeamsCsrcGmeetPipeline {
+   private readonly missing: MissingRange[] = [];
+   private rejectedOwnership = 0;
+   private timeoutPromotions = 0;
++  private readonly speaker: SpeakerState | undefined;
+ 
+   constructor(private readonly options: TeamsCsrcGmeetPipelineOptions) {
+     this.onsetGapMs = Math.max(0, options.onsetGapMs ?? 1000);
+@@ -210,11 +301,38 @@ export class TeamsCsrcGmeetPipeline {
+         // the head of a growing result must not delete the genuine speech that follows it.
+         ?? ((text) => teamsWindowHallucinationRule(text) !== null),
+     });
++    if (options.speaker) {
++      const speaker = options.speaker;
++      const flickerHoldMs = Math.max(0, options.flickerHoldMs ?? 1500);
++      const edgeGuardMs = Math.max(0, speaker.edgeGuardMs ?? flickerHoldMs);
++      const log = speaker.log ?? (() => {});
++      this.speaker = {
++        resolver: new TeamsSpeakerResolver({
++          ...speaker,
++          silenceRms: speaker.silenceRms ?? options.buffer?.silenceRmsThreshold ?? 0.0025,
++          log,
++        }),
++        ring: new TeamsPcmRetention({ retainSec: speaker.retainSec ?? 90 }),
++        // A frame is judged only after onset backfill and every edge that could guard it arrived.
++        tracker: new TeamsSoloRouteTracker({
++          settleMs: this.lookbackMs + flickerHoldMs + edgeGuardMs + 500,
++          edgeGuardMs,
++          runEdgeTrimMs: speaker.runEdgeTrimMs,
++        }),
++        onDecision: speaker.onDecision ?? ((event) => log(`[teams-speaker] ${JSON.stringify(event)}`)),
++        jobs: new Set(),
++        inflight: new Set(),
++        losers: new Map(),
++        retry: new Map(),
++        attempted: new Map(),
++      };
++    }
+     this.channelizer = new TeamsCsrcChannelizer({
+       lookbackMs: options.lookbackMs,
+       flickerHoldMs: options.flickerHoldMs,
+       onFrame: (frame) => {
+         options.onRoutedFrame?.(frame);
++        this.speakerFrame(frame);
+         this.recordRoutedSpan(frame.csrc, frame.tsMs, frame.tsMs + frame.pcm.length / 16_000 * 1000);
+         this.routeFrame(frame.csrc, frame.pcm, frame.tsMs);
+       },
+@@ -333,6 +451,7 @@ export class TeamsCsrcGmeetPipeline {
+     this.channelizer.feedAudio(pcm, tsMs);
+     this.trackNamer.tick(tsMs + pcm.length / 16_000 * 1000);
+     this.promoteTimedOutDrafts(tsMs);
++    this.driveEnrollment(tsMs + pcm.length / 16_000 * 1000);
+   }
+ 
+   recordTransportEvent(event: TransportEvent): void {
+@@ -345,6 +464,7 @@ export class TeamsCsrcGmeetPipeline {
+       if (open) open.endMs = event.tMs;
+     }
+     this.ownership.set(event.csrc, intervals);
++    this.speaker?.tracker.recordEdge(event.csrc, event.tMs);
+     this.channelizer.recordTransportEvent(event);
+   }
+ 
+@@ -390,9 +510,15 @@ export class TeamsCsrcGmeetPipeline {
+       rejectedOwnership: this.rejectedOwnership,
+       timeoutPromotions: this.timeoutPromotions,
+       contestedPairs: this.contests.size,
++      ...(this.speaker ? { speaker: this.speaker.resolver.health() } : {}),
+     };
+   }
+ 
++  /** Deterministic test seam: wait for every scheduled enrollment and contest resolution. */
++  async settleSpeaker(): Promise<void> {
++    while (this.speaker?.jobs.size) await Promise.all([...this.speaker.jobs]);
++  }
++
+   async flush(): Promise<void> {
+     this.promoteTimedOutDrafts(Number.POSITIVE_INFINITY, true);
+     for (const state of this.tracks.values()) await this.flushSource(state.key);
+@@ -412,6 +538,9 @@ export class TeamsCsrcGmeetPipeline {
+     await this.flush();
+     this.trackNamer.finish();
+     this.manager.removeAll();
++    // Centroids and retained audio are meeting-local: nothing survives teardown.
++    this.speaker?.resolver.forget();
++    this.speaker?.ring.clear();
+   }
+ 
+   private routeFrame(csrc: number, pcm: Float32Array, tsMs: number): void {
+@@ -516,7 +645,22 @@ export class TeamsCsrcGmeetPipeline {
+     return true;
+   }
+ 
+-  private emit(segment: TeamsCsrcTranscriptSegment): void {
++  private emit(incoming: TeamsCsrcTranscriptSegment): void {
++    let segment = incoming;
++    if (segment.text.trim()) {
++      // A row the speaker resolver already decided against keeps losing the winner's words when
++      // the lane re-publishes it (a later confirmation pass, a timeout-promoted extension).
++      const remaining = this.applyLoserTrim(segment);
++      if (remaining === '') {
++        this.rawPublished.delete(segment.segmentId);
++        this.removeContestsFor(segment.segmentId);
++        const previous = this.published.get(segment.segmentId);
++        this.published.delete(segment.segmentId);
++        if (previous) this.options.onSegment({ ...previous, text: '', completed: false });
++        return;
++      }
++      if (remaining !== null) segment = { ...segment, text: remaining };
++    }
+     if (!segment.completed && !segment.text.trim()) {
+       this.rawPublished.delete(segment.segmentId);
+       this.removeContestsFor(segment.segmentId);
+@@ -595,8 +739,157 @@ export class TeamsCsrcGmeetPipeline {
+     for (const rival of this.rawPublished.values()) {
+       if (rival.segmentId === segmentId || !rival.completed || !rival.text.trim()) continue;
+       const contest = detectTeamsWordContest(row, rival, this.contestSubmissions, this.routedSpans);
+-      if (contest) this.contests.set(this.contestKey(row.segmentId, rival.segmentId), contest);
++      if (!contest) continue;
++      const key = this.contestKey(row.segmentId, rival.segmentId);
++      this.contests.set(key, contest);
++      this.scheduleSpeakerResolution(key, contest, row, rival);
++    }
++  }
++
++  // ── speaker centroids ──────────────────────────────────────────────────────────────────────
++
++  private speakerFrame(frame: TeamsCsrcVirtualFrame): void {
++    const speaker = this.speaker;
++    if (!speaker?.resolver.enabled) return;
++    const endMs = frame.tsMs + frame.pcm.length / 16_000 * 1000;
++    speaker.ring.push(frame.pcm, frame.tsMs);
++    speaker.resolver.noteLaneAudio(frame.csrc, frame.tsMs);
++    speaker.tracker.recordFrame(frame.csrc, frame.tsMs, endMs, frame.backfilled);
++  }
++
++  private driveEnrollment(nowMs: number): void {
++    const speaker = this.speaker;
++    if (!speaker?.resolver.enabled) return;
++    const offers = [...speaker.retry.values(), ...speaker.tracker.advance(nowMs)];
++    speaker.retry.clear();
++    for (const interval of offers) {
++      this.trackSpeakerJob(speaker.resolver.enroll(interval, speaker.ring).then((outcome) => {
++        if (outcome === 'busy' && interval.closed) speaker.retry.set(interval.csrc, interval);
++      }));
++    }
++  }
++
++  private trackSpeakerJob(job: Promise<void>): void {
++    const speaker = this.speaker;
++    if (!speaker) return;
++    const tracked = job.catch((error) => this.options.onError?.(error));
++    speaker.jobs.add(tracked);
++    void tracked.finally(() => speaker.jobs.delete(tracked));
++  }
++
++  /** A NEW contest (or one whose rows/words changed) gets one asynchronous resolution. */
++  private scheduleSpeakerResolution(
++    key: string,
++    contest: TeamsWordContest,
++    row: TeamsCsrcTranscriptSegment,
++    rival: TeamsCsrcTranscriptSegment,
++  ): void {
++    const speaker = this.speaker;
++    if (!speaker) return;
++    const signature = contestSignature(contest);
++    if (speaker.inflight.has(key) || speaker.attempted.get(key) === signature) return;
++    speaker.attempted.set(key, signature);
++    if (speaker.attempted.size > 2000) speaker.attempted.delete(speaker.attempted.keys().next().value!);
++    speaker.inflight.add(key);
++    const sharedIntervals = teamsSharedRoutedIntervals(
++      this.routedSpans,
++      contest.leftCsrc,
++      contest.rightCsrc,
++      Math.max(row.startMs, rival.startMs),
++      Math.min(row.endMs, rival.endMs),
++    );
++    const phraseIntervals = [contest.leftPhraseMs, contest.rightPhraseMs]
++      .filter((interval): interval is { startMs: number; endMs: number } => !!interval);
++    this.trackSpeakerJob((async () => {
++      try {
++        const decision = await speaker.resolver.resolve({ contest, sharedIntervals, phraseIntervals }, speaker.ring);
++        this.applySpeakerDecision(key, contest, signature, decision);
++      } finally {
++        speaker.inflight.delete(key);
++      }
++    })());
++  }
++
++  /** The decided loser's text without the winner's words; null when nothing applies. */
++  private applyLoserTrim(segment: TeamsCsrcTranscriptSegment): string | null {
++    const loser = this.speaker?.losers.get(segment.segmentId);
++    if (!loser) return null;
++    if (!this.rawPublished.get(loser.winnerSegmentId)?.text.trim()) return null;
++    const tokens = tokenizeTeamsContestText(segment.text);
++    let best = -1;
++    for (let index = 0; index + loser.phrase.length <= tokens.length; index++) {
++      if (!loser.phrase.every((word, offset) => tokens[index + offset].normalized === word)) continue;
++      if (best < 0 || Math.abs(index - loser.tokenStart) < Math.abs(best - loser.tokenStart)) best = index;
++    }
++    return best < 0 ? null : removeTeamsTokenRange(segment.text, best, loser.phrase.length);
++  }
++
++  /** The winner's row is never touched; the loser loses only the contested words. */
++  private applySpeakerDecision(
++    key: string,
++    contest: TeamsWordContest,
++    signature: string,
++    decision: TeamsSpeakerDecision,
++  ): void {
++    const speaker = this.speaker!;
++    let action: TeamsSpeakerDecisionEvent['action'] = 'none';
++    if (decision.decision === 'winner' && decision.loserSegmentId && decision.winnerSegmentId) {
++      const current = this.contests.get(key);
++      const loser = this.rawPublished.get(decision.loserSegmentId);
++      const winner = this.rawPublished.get(decision.winnerSegmentId);
++      const remaining = current && loser
++        ? removeTeamsTokenRange(
++          loser.text,
++          current.leftSegmentId === loser.segmentId ? current.leftTokenStart : current.rightTokenStart,
++          current.tokenLength,
++        )
++        : null;
++      if (!current || !loser?.completed || !winner?.completed || contestSignature(current) !== signature
++          || remaining === null) {
++        action = 'dropped';
++      } else {
++        this.contests.delete(key);
++        const tokenStart = current.leftSegmentId === loser.segmentId ? current.leftTokenStart : current.rightTokenStart;
++        speaker.losers.set(loser.segmentId, {
++          winnerSegmentId: winner.segmentId,
++          phrase: tokenizeTeamsContestText(loser.text).slice(tokenStart, tokenStart + current.tokenLength)
++            .map((token) => token.normalized),
++          tokenStart,
++        });
++        if (speaker.losers.size > 2000) speaker.losers.delete(speaker.losers.keys().next().value!);
++        if (!remaining) {
++          action = 'retracted';
++          this.emit({ ...loser, text: '', completed: false });
++        } else {
++          action = 'trimmed';
++          this.rawPublished.set(loser.segmentId, { ...loser, text: remaining, completed: true });
++          // A later contest on the trimmed row is judged against the trimmed text.
++          this.refreshContestsFor(loser.segmentId);
++          this.reconcilePublished();
++        }
++      }
++      speaker.resolver.recordAction(action);
+     }
++    try {
++      speaker.onDecision({
++        contestKey: key,
++        leftSegmentId: contest.leftSegmentId,
++        rightSegmentId: contest.rightSegmentId,
++        leftCsrc: contest.leftCsrc,
++        rightCsrc: contest.rightCsrc,
++        decision: decision.decision,
++        reason: decision.reason,
++        ...(decision.winnerCsrc !== undefined ? { winnerCsrc: decision.winnerCsrc } : {}),
++        ...(decision.loserCsrc !== undefined ? { loserCsrc: decision.loserCsrc } : {}),
++        ...(decision.loserSegmentId !== undefined ? { loserSegmentId: decision.loserSegmentId } : {}),
++        sims: decision.sims,
++        ...(decision.margin !== undefined ? { margin: decision.margin } : {}),
++        ...(decision.audio
++          ? { audioStartMs: Math.round(decision.audio.startMs), audioEndMs: Math.round(decision.audio.endMs) }
++          : {}),
++        action,
++      });
++    } catch { /* telemetry never disturbs the transcript */ }
+   }
+ 
+   private refreshContestsForSource(sourceKey: string): void {
+@@ -645,8 +938,8 @@ export class TeamsCsrcGmeetPipeline {
+   }
+ 
+   private async settleAll(): Promise<void> {
+-    while (this.closing.size || this.inflight.size) {
+-      await Promise.all([...this.closing, ...this.inflight]);
++    while (this.closing.size || this.inflight.size || this.speaker?.jobs.size) {
++      await Promise.all([...this.closing, ...this.inflight, ...(this.speaker?.jobs ?? [])]);
+     }
+   }
+ }
+diff --git a/core/meetings/modules/mixed-pipeline/src/teams-pcm-retention.test.ts b/core/meetings/modules/mixed-pipeline/src/teams-pcm-retention.test.ts
+new file mode 100644
+index 0000000..8cdb580
+--- /dev/null
++++ b/core/meetings/modules/mixed-pipeline/src/teams-pcm-retention.test.ts
+@@ -0,0 +1,64 @@
++import { TeamsPcmRetention } from './teams-pcm-retention.js';
++
++let failed = 0;
++const check = (name: string, condition: boolean, detail = ''): void => {
++  console.log(`  ${condition ? '✅' : '❌'} ${name}${condition ? '' : ` — ${detail}`}`);
++  if (!condition) failed++;
++};
++
++// 100 ms frames (1600 samples) whose sample value encodes the frame index.
++const frame = (index: number) => new Float32Array(1600).fill(index / 1000);
++const f32 = (value: number) => Math.fround(value);
++
++{
++  const ring = new TeamsPcmRetention({ retainSec: 1 });
++  for (let index = 0; index < 5; index++) ring.push(frame(index), 10_000 + index * 100);
++  const slice = ring.slice(10_050, 10_250);
++  check('a covered slice has the exact sample length', slice?.length === 3200, String(slice?.length));
++  check('a slice starts mid-frame at the right sample',
++    slice?.[0] === 0 && slice?.[799] === 0 && slice?.[800] === f32(0.001),
++    `${slice?.[0]} ${slice?.[799]} ${slice?.[800]}`);
++  check('a slice spans later frames in order', slice?.[3199] === f32(0.002), String(slice?.[3199]));
++  check('a slice past the newest sample is not covered', ring.slice(10_400, 10_600) === null);
++  check('a slice before the oldest frame is not covered', ring.slice(9_900, 10_100) === null);
++  check('an empty or inverted interval is null',
++    ring.slice(10_100, 10_100) === null && ring.slice(10_200, 10_100) === null);
++  check('the same tsMs routed to a second lane is stored once',
++    ring.push(frame(1), 10_100) === false && ring.stats().frames === 5, JSON.stringify(ring.stats()));
++}
++
++{
++  const ring = new TeamsPcmRetention({ retainSec: 1 });
++  ring.push(frame(0), 0);
++  ring.push(frame(2), 200);
++  check('a hole between frames makes a slice uncovered', ring.slice(0, 300) === null);
++  ring.push(frame(1), 100);
++  check('a late (backfilled) frame is inserted in time order and closes the hole',
++    ring.slice(0, 300)?.[1600] === f32(0.001), String(ring.slice(0, 300)?.[1600]));
++  const jitter = new TeamsPcmRetention({ retainSec: 1, gapToleranceMs: 25 });
++  jitter.push(frame(0), 0);
++  jitter.push(frame(1), 110);
++  const slice = jitter.slice(0, 210);
++  check('a jitter gap within tolerance still counts as covered (zero-filled)',
++    slice?.[1700] === 0 && slice?.[1800] === f32(0.001), `${slice?.[1700]} ${slice?.[1800]}`);
++  const strict = new TeamsPcmRetention({ retainSec: 1, gapToleranceMs: 5 });
++  strict.push(frame(0), 0);
++  strict.push(frame(1), 110);
++  check('the same gap beyond a tighter tolerance is uncovered', strict.slice(0, 210) === null);
++}
++
++{
++  const ring = new TeamsPcmRetention({ retainSec: 1 });
++  for (let index = 0; index < 30; index++) ring.push(frame(index), index * 100);
++  const stats = ring.stats();
++  check('retention is bounded to retainSec behind the newest sample',
++    stats.frames <= 11 && stats.samples === stats.frames * 1600, JSON.stringify(stats));
++  check('evicted audio is no longer sliceable', ring.slice(500, 700) === null);
++  check('retained audio is still sliceable', ring.slice(2500, 2900)?.length === 6400);
++  check('a frame older than retention is refused', ring.push(frame(1), 100) === false);
++  ring.clear();
++  check('clear empties the ring', ring.stats().frames === 0 && ring.slice(2500, 2900) === null);
++}
++
++if (failed > 0) process.exit(1);
++console.log('\n✅ Teams PCM retention keeps routed mixed audio sliceable by capture time.');
+diff --git a/core/meetings/modules/mixed-pipeline/src/teams-pcm-retention.ts b/core/meetings/modules/mixed-pipeline/src/teams-pcm-retention.ts
+new file mode 100644
+index 0000000..88bd2a7
+--- /dev/null
++++ b/core/meetings/modules/mixed-pipeline/src/teams-pcm-retention.ts
+@@ -0,0 +1,115 @@
++/**
++ * TeamsPcmRetention — a bounded ring of the routed Teams mixed PCM, keyed by capture time.
++ *
++ * Contested phrases are detected post-confirm, seconds after their audio was routed; the
++ * channelizer's own onset ring (≈ lookback + flicker hold) is far too short to recover that audio.
++ * The speaker resolver slices the contested interval (and its enrollment windows) from here.
++ *
++ * Teams routes ONE immutable mixed frame to every active lane, so a frame is stored once per
++ * `tsMs`; a backfilled copy of a frame already held is ignored, and an older frame that arrives
++ * late (onset lookback promoted after a silent gap) is inserted in time order.
++ */
++export interface TeamsPcmRetentionOptions {
++  /** Seconds of audio kept behind the newest routed sample. Default 90. */
++  retainSec?: number;
++  /** Default 16000. */
++  sampleRate?: number;
++  /** A hole between consecutive frames larger than this makes a slice uncovered. Default 25 ms. */
++  gapToleranceMs?: number;
++}
++
++interface RetainedFrame { tsMs: number; endMs: number; pcm: Float32Array }
++
++export class TeamsPcmRetention {
++  private readonly retainMs: number;
++  private readonly sampleRate: number;
++  private readonly gapToleranceMs: number;
++  private readonly frames: RetainedFrame[] = [];
++  private readonly byTs = new Set<number>();
++  private newestEndMs = Number.NEGATIVE_INFINITY;
++  private samples = 0;
++
++  constructor(options: TeamsPcmRetentionOptions = {}) {
++    this.retainMs = Math.max(0, options.retainSec ?? 90) * 1000;
++    this.sampleRate = options.sampleRate ?? 16_000;
++    this.gapToleranceMs = Math.max(0, options.gapToleranceMs ?? 25);
++  }
++
++  /** Store one routed frame. Returns false for a duplicate or a frame already past retention. */
++  push(pcm: Float32Array, tsMs: number): boolean {
++    if (!Number.isFinite(tsMs) || pcm.length === 0 || this.byTs.has(tsMs)) return false;
++    const endMs = tsMs + (pcm.length / this.sampleRate) * 1000;
++    if (endMs < this.newestEndMs - this.retainMs) return false;
++    const frame = { tsMs, endMs, pcm };
++    let index = this.frames.length;
++    if (index > 0 && this.frames[index - 1].tsMs > tsMs) {
++      let lo = 0;
++      let hi = this.frames.length;
++      while (lo < hi) {
++        const mid = (lo + hi) >> 1;
++        if (this.frames[mid].tsMs < tsMs) lo = mid + 1;
++        else hi = mid;
++      }
++      index = lo;
++    }
++    this.frames.splice(index, 0, frame);
++    this.byTs.add(tsMs);
++    this.samples += pcm.length;
++    this.newestEndMs = Math.max(this.newestEndMs, endMs);
++    this.evict();
++    return true;
++  }
++
++  /** The PCM covering [startMs, endMs), or null unless retained frames cover all of it. */
++  slice(startMs: number, endMs: number): Float32Array | null {
++    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || !(endMs > startMs)) return null;
++    const tol = this.gapToleranceMs;
++    const overlapping = this.frames.filter((frame) => frame.endMs > startMs && frame.tsMs < endMs);
++    if (!overlapping.length) return null;
++    if (overlapping[0].tsMs > startMs + tol) return null;
++    let coveredTo = overlapping[0].endMs;
++    for (let index = 1; index < overlapping.length; index++) {
++      if (overlapping[index].tsMs > coveredTo + tol) return null;
++      coveredTo = Math.max(coveredTo, overlapping[index].endMs);
++    }
++    if (coveredTo < endMs - tol) return null;
++    const length = Math.max(0, Math.round(((endMs - startMs) / 1000) * this.sampleRate));
++    const out = new Float32Array(length);
++    for (const frame of overlapping) {
++      const offset = Math.round(((frame.tsMs - startMs) / 1000) * this.sampleRate);
++      const from = Math.max(0, -offset);
++      const to = Math.min(frame.pcm.length, length - offset);
++      if (to > from) out.set(frame.pcm.subarray(from, to), offset + from);
++    }
++    return out;
++  }
++
++  /** Retained frames, samples, and the covered time range (health/tests). */
++  stats(): { frames: number; samples: number; oldestMs: number | null; newestMs: number | null } {
++    return {
++      frames: this.frames.length,
++      samples: this.samples,
++      oldestMs: this.frames[0]?.tsMs ?? null,
++      newestMs: this.frames.length ? this.newestEndMs : null,
++    };
++  }
++
++  /** Meeting teardown: no retained audio survives the call. */
++  clear(): void {
++    this.frames.length = 0;
++    this.byTs.clear();
++    this.samples = 0;
++    this.newestEndMs = Number.NEGATIVE_INFINITY;
++  }
++
++  private evict(): void {
++    const floor = this.newestEndMs - this.retainMs;
++    let drop = 0;
++    while (drop < this.frames.length && this.frames[drop].endMs < floor) {
++      this.byTs.delete(this.frames[drop].tsMs);
++      this.samples -= this.frames[drop].pcm.length;
++      drop++;
++    }
++    if (drop) this.frames.splice(0, drop);
++  }
++}
+diff --git a/core/meetings/modules/mixed-pipeline/src/teams-speaker-centroids.test.ts b/core/meetings/modules/mixed-pipeline/src/teams-speaker-centroids.test.ts
+new file mode 100644
+index 0000000..6adc977
+--- /dev/null
++++ b/core/meetings/modules/mixed-pipeline/src/teams-speaker-centroids.test.ts
+@@ -0,0 +1,457 @@
++import {
++  cosine,
++  TeamsSoloRouteTracker,
++  TeamsSpeakerResolver,
++  type TeamsSoloInterval,
++  type TeamsSpeakerResolverOptions,
++} from './teams-speaker-centroids.js';
++import type { TeamsWordContest } from './teams-contested-word-marker.js';
++import { TeamsPcmRetention } from './teams-pcm-retention.js';
++
++let failed = 0;
++const check = (name: string, condition: boolean, detail = ''): void => {
++  console.log(`  ${condition ? '✅' : '❌'} ${name}${condition ? '' : ` — ${detail}`}`);
++  if (!condition) failed++;
++};
++
++// ── Fake embedder: synthetic "voices" are tone sets; the embedding is the share of power in five
++// fixed bands. One dominant band (plus a weak formant) is a voice; two strong bands at once is a
++// mixture and maps to an axis orthogonal to every voice ("far from both"). Silence has its own axis.
++const SR = 16_000;
++const BANDS = [180, 260, 340, 420, 500];
++type Voice = Array<[frequency: number, amplitude: number]>;
++const A: Voice = [[180, 0.1], [340, 0.03]];
++const B: Voice = [[260, 0.1], [420, 0.03]];
++const C: Voice = [[500, 0.1]];
++const A_LIKE: Voice = [[180, 0.1], [260, 0.05]];   // embeds close to A: a "similar voice"
++const MIX: Voice = [...A, ...B];
++const SILENCE: Voice = [];
++const withFormant = (voice: Voice, amplitude: number): Voice => [voice[0], [voice[1]?.[0] ?? 340, amplitude]];
++
++function goertzel(pcm: Float32Array, frequency: number): number {
++  const coefficient = 2 * Math.cos((2 * Math.PI * frequency) / SR);
++  let s1 = 0; let s2 = 0;
++  for (let index = 0; index < pcm.length; index++) {
++    const s0 = pcm[index] + coefficient * s1 - s2;
++    s2 = s1; s1 = s0;
++  }
++  return s1 * s1 + s2 * s2 - coefficient * s1 * s2;
++}
++
++let embedCalls = 0;
++async function fakeEmbed(pcm: Float32Array): Promise<Float32Array> {
++  embedCalls++;
++  const vector = new Float32Array(BANDS.length + 2);
++  const powers = BANDS.map((frequency) => goertzel(pcm, frequency));
++  const total = powers.reduce((sum, value) => sum + value, 0);
++  if (!(total > 1e-6)) { vector[BANDS.length + 1] = 1; return vector; }
++  const shares = powers.map((value) => value / total);
++  if (shares.filter((share) => share > 0.25).length >= 2) { vector[BANDS.length] = 1; return vector; }
++  shares.forEach((share, index) => { vector[index] = Math.sqrt(share); });
++  return vector;
++}
++
++function speak(ring: TeamsPcmRetention, voice: Voice, startMs: number, endMs: number): void {
++  for (let ts = startMs; ts < endMs; ts += 100) {
++    const pcm = new Float32Array(1600);
++    for (let index = 0; index < pcm.length; index++) {
++      const t = ts / 1000 + index / SR;
++      for (const [frequency, amplitude] of voice) pcm[index] += amplitude * Math.sin(2 * Math.PI * frequency * t);
++    }
++    ring.push(pcm, ts);
++  }
++}
++
++let clock = 0;
++const make = (extra: Partial<TeamsSpeakerResolverOptions> = {}) => new TeamsSpeakerResolver({
++  embed: fakeEmbed, now: () => clock, ...extra,
++});
++const solo = (csrc: number, run: number, startMs: number, endMs: number, closed = true): TeamsSoloInterval =>
++  ({ csrc, runId: `${csrc}:${run}`, startMs, endMs, closed });
++
++// ── sanity of the fake embedder itself ──
++{
++  const ring = new TeamsPcmRetention({ retainSec: 600 });
++  speak(ring, A, 0, 3000); speak(ring, B, 3000, 6000); speak(ring, MIX, 6000, 9000); speak(ring, A_LIKE, 9000, 12000);
++  const [a, b, mix, aLike] = await Promise.all([[0, 3000], [3000, 6000], [6000, 9000], [9000, 12000]]
++    .map(([s, e]) => fakeEmbed(ring.slice(s, e)!)));
++  check('fake embedder: distinct voices give distinct vectors', cosine(a, b) < 0.1, String(cosine(a, b)));
++  check('fake embedder: a mixture is far from both voices', cosine(mix, a) < 0.1 && cosine(mix, b) < 0.1,
++    `${cosine(mix, a)} ${cosine(mix, b)}`);
++  check('fake embedder: a similar voice embeds close', cosine(a, aLike) > 0.75 && cosine(a, aLike) < 0.95,
++    String(cosine(a, aLike)));
++}
++
++// ── enrollment admission rules ──
++{
++  clock = 0; embedCalls = 0;
++  const ring = new TeamsPcmRetention({ retainSec: 600 });
++  speak(ring, A, 0, 60_000);
++  // Pinned to the original (slower) enrollment settings: these checks are about the admission rules.
++  const resolver = make({ enrollMinSec: 2, enrollWindowSec: 3, enrollIntervalMs: 10_000, enrollEarlyCohesion: 1.01 });
++  check('a closed stretch below enrollMinSec is refused', await resolver.enroll(solo(201, 1, 0, 1500), ring) === 'too-short');
++  check('an open stretch shorter than one 3 s window waits', await resolver.enroll(solo(201, 2, 0, 2500, false), ring) === 'wait');
++  check('a closed 2.5 s voiced solo stretch is admitted', await resolver.enroll(solo(201, 2, 0, 2500), ring) === 'admitted');
++  check('only one reference window per turn', await resolver.enroll(solo(201, 2, 0, 2500), ring) === 'same-turn');
++  check('one embed per CSRC per 10 s', await resolver.enroll(solo(201, 3, 10_000, 13_000), ring) === 'rate-limited'
++    && embedCalls === 1, String(embedCalls));
++  clock = 10_000;
++  check('a window adjacent in time to a kept one is not a distinct turn',
++    await resolver.enroll(solo(201, 4, 3_000, 6_000), ring) === 'adjacent');
++  check('the rate limit is per CSRC (another lane embeds at once)',
++    await resolver.enroll(solo(840, 1, 20_000, 23_000), ring) === 'admitted');
++  check('a long closed stretch is cut into one 3 s window',
++    await resolver.enroll(solo(201, 5, 20_000, 30_000), ring) === 'admitted'
++      && resolver.windowsFor(201).some((w) => w.startMs === 20_000 && w.endMs === 23_000),
++    JSON.stringify(resolver.windowsFor(201)));
++  clock = 20_000;
++  check('a stretch outside the retained audio is a ring miss',
++    await resolver.enroll(solo(201, 6, 70_000, 73_000), ring) === 'ring-miss');
++  const quiet = new TeamsPcmRetention({ retainSec: 600 });
++  speak(quiet, SILENCE, 0, 3000);
++  check('an unvoiced stretch is refused by the RMS floor', await resolver.enroll(solo(202, 7, 0, 3000), quiet) === 'unvoiced');
++  const late = new TeamsPcmRetention({ retainSec: 600 });
++  speak(late, SILENCE, 0, 3000); speak(late, A, 3000, 6000);
++  check('a long stretch skips a silent first window and takes the voiced one',
++    await resolver.enroll(solo(301, 1, 0, 6000), late) === 'admitted'
++      && resolver.windowsFor(301)[0]?.startMs === 3000, JSON.stringify(resolver.windowsFor(301)));
++  resolver.noteContestInterval({ startMs: 40_000, endMs: 41_000 });
++  check('a stretch overlapping a known contest is refused',
++    await resolver.enroll(solo(201, 8, 39_000, 42_000), ring) === 'contested');
++  check('not ready before three windows', !resolver.isReady(201), JSON.stringify(resolver.windowsFor(201)));
++  clock = 30_000;
++  check('a third distinct turn is admitted', await resolver.enroll(solo(201, 9, 45_000, 48_000), ring) === 'admitted');
++  check('three cohesive windows from distinct turns make the centroid ready', resolver.isReady(201));
++  resolver.noteContestInterval({ startMs: 21_000, endMs: 22_000 });
++  check('a contest noted later evicts the reference window inside it and un-readies the lane',
++    resolver.windowsFor(201).length === 2 && !resolver.isReady(201), JSON.stringify(resolver.windowsFor(201)));
++  const health = resolver.health();
++  // The contest at 21–22 s also evicted CSRC 840's window at 20–23 s.
++  check('enrollment counters are reported', health.enrollEmbeds === 5 && health.enrollWindows === 3
++    && health.lanesEnrolled === 0 && health.enrollRejected >= 4, JSON.stringify(health));
++}
++
++// ── cohesion / outlier handling ──
++{
++  clock = 0;
++  const ring = new TeamsPcmRetention({ retainSec: 600 });
++  speak(ring, withFormant(A, 0.02), 0, 3000);
++  speak(ring, withFormant(A, 0.04), 10_000, 13_000);
++  speak(ring, B, 20_000, 23_000);                 // a mislabelled window: B talking under CSRC 201
++  speak(ring, withFormant(A, 0.03), 30_000, 33_000);
++  const resolver = make({ enrollIntervalMs: 0 });
++  await resolver.enroll(solo(201, 1, 0, 3000), ring);
++  await resolver.enroll(solo(201, 2, 10_000, 13_000), ring);
++  check('an outlier window is dropped rather than poisoning the centroid',
++    await resolver.enroll(solo(201, 3, 20_000, 23_000), ring) === 'outlier' && resolver.windowsFor(201).length === 2,
++    JSON.stringify(resolver.windowsFor(201)));
++  await resolver.enroll(solo(201, 4, 30_000, 33_000), ring);
++  check('the centroid forms from the agreeing windows only', resolver.isReady(201)
++    && resolver.windowsFor(201).every((w) => w.startMs !== 20_000), JSON.stringify(resolver.windowsFor(201)));
++
++  const first = make({ enrollIntervalMs: 0 });
++  await first.enroll(solo(201, 3, 20_000, 23_000), ring);   // the bad window arrives FIRST
++  await first.enroll(solo(201, 1, 0, 3000), ring);
++  check('two disagreeing windows never form a centroid', !first.isReady(201));
++  await first.enroll(solo(201, 2, 10_000, 13_000), ring);
++  check('a bad first window is evicted once a third window shows who agrees',
++    first.windowsFor(201).length === 2 && first.windowsFor(201).every((w) => w.startMs !== 20_000),
++    JSON.stringify(first.windowsFor(201)));
++
++  const capped = make({ enrollIntervalMs: 0 });
++  const many = new TeamsPcmRetention({ retainSec: 600 });
++  for (let turn = 0; turn < 15; turn++) speak(many, withFormant(A, 0.01 + turn * 0.003), turn * 5000, turn * 5000 + 3000);
++  for (let turn = 0; turn < 15; turn++) await capped.enroll(solo(201, turn, turn * 5000, turn * 5000 + 3000), many);
++  check('the reference bank is capped at 12 windows per CSRC', capped.windowsFor(201).length === 12,
++    String(capped.windowsFor(201).length));
++}
++
++// ── resolution decisions ──
++const contest: TeamsWordContest = {
++  leftSegmentId: 'csrc-201:1:1000', rightSegmentId: 'csrc-840:1:1000', leftCsrc: 201, rightCsrc: 840,
++  leftTokenStart: 1, rightTokenStart: 0, tokenLength: 5, contestedText: 'x', sharedRoutedMs: 3000, medianWordDeltaMs: 0,
++};
++async function enrolledPair(other: Voice = B) {
++  clock = 0;
++  const ring = new TeamsPcmRetention({ retainSec: 900 });
++  const resolver = make({ enrollIntervalMs: 0 });
++  for (let turn = 0; turn < 3; turn++) {
++    speak(ring, withFormant(A, 0.02 + turn * 0.01), turn * 10_000, turn * 10_000 + 3000);
++    speak(ring, other.length > 1 ? withFormant(other, 0.02 + turn * 0.01) : other, turn * 10_000 + 5000, turn * 10_000 + 8000);
++    await resolver.enroll(solo(201, turn, turn * 10_000, turn * 10_000 + 3000), ring);
++    await resolver.enroll(solo(840, turn, turn * 10_000 + 5000, turn * 10_000 + 8000), ring);
++  }
++  return { ring, resolver };
++}
++{
++  const { ring, resolver } = await enrolledPair();
++  check('both lanes enrolled', resolver.isReady(201) && resolver.isReady(840), JSON.stringify(resolver.health()));
++  speak(ring, A, 100_000, 103_000);
++  speak(ring, B, 110_000, 113_000);
++  speak(ring, MIX, 120_000, 123_000);
++  speak(ring, C, 130_000, 133_000);
++  const at = (startMs: number, endMs: number) => ({ contest, sharedIntervals: [{ startMs, endMs }] });
++
++  const a = await resolver.resolve(at(100_000, 103_000), ring);
++  check('A speaking under both lanes resolves to CSRC 201; the loser is 840\'s row',
++    a.decision === 'winner' && a.winnerCsrc === 201 && a.loserSegmentId === contest.rightSegmentId
++      && a.loserCsrc === 840 && (a.sims[201] ?? 0) > 0.9, JSON.stringify(a));
++  const b = await resolver.resolve(at(110_000, 113_000), ring);
++  check('B speaking resolves to CSRC 840; the loser is 201\'s row',
++    b.decision === 'winner' && b.winnerCsrc === 840 && b.loserSegmentId === contest.leftSegmentId, JSON.stringify(b));
++  const mix = await resolver.resolve(at(120_000, 123_000), ring);
++  check('true crosstalk (a mixture) abstains on the similarity floor', mix.decision === 'abstain' && mix.reason === 'low-sim',
++    JSON.stringify(mix));
++  const c = await resolver.resolve(at(130_000, 133_000), ring);
++  check('a third voice abstains on the similarity floor', c.decision === 'abstain' && c.reason === 'low-sim', JSON.stringify(c));
++  const short = await resolver.resolve(at(100_000, 100_700), ring);
++  check('under 0.8 s of contested audio abstains', short.reason === 'too-short', JSON.stringify(short));
++  const miss = await resolver.resolve(at(200_000, 203_000), ring);
++  check('contested audio no longer retained abstains', miss.reason === 'ring-miss', JSON.stringify(miss));
++  const trimmed = await resolver.resolve({
++    contest,
++    sharedIntervals: [{ startMs: 99_000, endMs: 99_500 }, { startMs: 100_000, endMs: 113_000 }],
++    phraseIntervals: [{ startMs: 100_500, endMs: 102_000 }, { startMs: 100_400, endMs: 102_200 }],
++  }, ring);
++  check('the shared span is trimmed to the contested words\' time span (union over both rows)',
++    trimmed.audio?.startMs === 100_400 && trimmed.audio?.endMs === 102_200 && trimmed.winnerCsrc === 201,
++    JSON.stringify(trimmed));
++  const tooShortPhrase = await resolver.resolve({
++    contest, sharedIntervals: [{ startMs: 100_000, endMs: 103_000 }],
++    phraseIntervals: [{ startMs: 100_500, endMs: 101_200 }],
++  }, ring);
++  check('a phrase shorter than 1.2 s abstains even inside a long shared span', tooShortPhrase.reason === 'too-short',
++    JSON.stringify(tooShortPhrase));
++  const noRef = await resolver.resolve({ contest: { ...contest, rightCsrc: 999 }, sharedIntervals: [{ startMs: 100_000, endMs: 103_000 }] }, ring);
++  check('a lane without a centroid abstains (never a guess)', noRef.reason === 'no-centroid', JSON.stringify(noRef));
++  const health = resolver.health();
++  check('decision counters', health.contests === 9 && health.resolved === 3 && health.abstained === 6,
++    JSON.stringify(health));
++  resolver.recordAction('trimmed'); resolver.recordAction('retracted');
++  check('action counters', resolver.health().trimmed === 1 && resolver.health().retracted === 1);
++  check('the decided contest interval can never become a reference window',
++    await resolver.enroll(solo(201, 50, 100_000, 103_000), ring) === 'contested');
++  resolver.forget();
++  check('teardown forgets every centroid', !resolver.isReady(201) && resolver.health().enrollWindows === 0);
++}
++{
++  const { ring, resolver } = await enrolledPair(A_LIKE);
++  speak(ring, A, 100_000, 103_000);
++  const similar = await resolver.resolve({ contest, sharedIntervals: [{ startMs: 100_000, endMs: 103_000 }] }, ring);
++  check('two voices that embed alike abstain on the margin', similar.decision === 'abstain' && similar.reason === 'low-margin'
++    && (similar.margin ?? 1) < 0.12, JSON.stringify(similar));
++  const loose = await (async () => {
++    const r = await enrolledPair(A_LIKE);
++    speak(r.ring, A, 100_000, 103_000);
++    const looser = new TeamsSpeakerResolver({ embed: fakeEmbed, now: () => clock, enrollIntervalMs: 0, minMargin: 0.01 });
++    for (let turn = 0; turn < 3; turn++) {
++      await looser.enroll(solo(201, turn, turn * 10_000, turn * 10_000 + 3000), r.ring);
++      await looser.enroll(solo(840, turn, turn * 10_000 + 5000, turn * 10_000 + 8000), r.ring);
++    }
++    return looser.resolve({ contest, sharedIntervals: [{ startMs: 100_000, endMs: 103_000 }] }, r.ring);
++  })();
++  check('the margin threshold is an option (a looser margin decides the same audio)',
++    loose.decision === 'winner' && loose.winnerCsrc === 201, JSON.stringify(loose));
++}
++
++// ── embed failures ──
++{
++  const { ring, resolver: _unused } = await enrolledPair();
++  void _unused;
++  let fail: 'none' | 'error' | 'unavailable' = 'none';
++  const logs: string[] = [];
++  const resolver = new TeamsSpeakerResolver({
++    now: () => clock, enrollIntervalMs: 0, log: (line) => logs.push(line),
++    embed: async (pcm) => {
++      if (fail === 'error') throw new Error('HTTP 500');
++      if (fail === 'unavailable') throw Object.assign(new Error('HTTP 503'), { name: 'SpeakerEmbedUnavailable' });
++      return fakeEmbed(pcm);
++    },
++  });
++  for (let turn = 0; turn < 3; turn++) {
++    await resolver.enroll(solo(201, turn, turn * 10_000, turn * 10_000 + 3000), ring);
++    await resolver.enroll(solo(840, turn, turn * 10_000 + 5000, turn * 10_000 + 8000), ring);
++  }
++  speak(ring, A, 100_000, 103_000);
++  const request = { contest, sharedIntervals: [{ startMs: 100_000, endMs: 103_000 }] };
++  fail = 'error';
++  const errored = await resolver.resolve(request, ring);
++  check('an ordinary embed failure abstains, is counted, and keeps the resolver on',
++    errored.reason === 'embed-error' && resolver.health().embedErrors === 1 && resolver.enabled, JSON.stringify(errored));
++  speak(ring, A, 60_000, 63_000);
++  check('an ordinary enrollment failure is counted too',
++    await resolver.enroll(solo(201, 40, 60_000, 63_000), ring) === 'embed-error' && resolver.health().embedErrors === 2);
++  fail = 'unavailable';
++  const unavailable = await resolver.resolve(request, ring);
++  check('an unavailable service disables the resolver for the call with one warning',
++    unavailable.reason === 'disabled' && !resolver.enabled && logs.filter((l) => l.includes('disabled')).length === 1 && resolver.health().embedErrors === 2,
++    JSON.stringify({ unavailable, logs }));
++  fail = 'none';
++  check('a disabled resolver neither enrolls nor resolves',
++    await resolver.enroll(solo(201, 41, 70_000, 73_000), ring) === 'disabled'
++      && (await resolver.resolve(request, ring)).reason === 'disabled' && logs.filter((l) => l.includes('disabled')).length === 1);
++}
++
++// ── faster enrollment defaults: 1.5 s minimum, 2.5 s windows, 3 s per-CSRC rate limit ──
++{
++  clock = 0;
++  const ring = new TeamsPcmRetention({ retainSec: 600 });
++  speak(ring, A, 0, 60_000);
++  const resolver = make();
++  check('default: a closed 1.6 s stretch is admitted (enrollMinSec 1.5)',
++    await resolver.enroll(solo(201, 1, 0, 1600), ring) === 'admitted');
++  check('default: an open stretch waits for one 2.5 s window', await resolver.enroll(solo(840, 1, 0, 2400, false), ring) === 'wait');
++  clock = 2_000;
++  check('default: the rate limit is 3 s', await resolver.enroll(solo(201, 2, 10_000, 20_000), ring) === 'rate-limited');
++  clock = 3_000;
++  check('default: long stretches are cut at 2.5 s', await resolver.enroll(solo(201, 2, 10_000, 20_000), ring) === 'admitted'
++    && resolver.windowsFor(201).some((w) => w.startMs === 10_000 && w.endMs === 12_500), JSON.stringify(resolver.windowsFor(201)));
++}
++
++// ── early cohesion: two strongly agreeing windows make a usable centroid ──
++{
++  clock = 0;
++  const ring = new TeamsPcmRetention({ retainSec: 600 });
++  speak(ring, withFormant(A, 0.02), 0, 3000);
++  speak(ring, withFormant(A, 0.04), 10_000, 13_000);
++  speak(ring, A_LIKE, 20_000, 23_000);    // cosine to A ≈ 0.85: agrees, but not "strongly" at 0.9
++  const logs: string[] = [];
++  const resolver = make({ enrollIntervalMs: 0, log: (line) => logs.push(line) });
++  resolver.noteLaneAudio(201, 0);
++  await resolver.enroll(solo(201, 1, 0, 3000), ring);
++  check('one window is never a centroid', !resolver.isReady(201));
++  clock = 13_000;
++  await resolver.enroll(solo(201, 2, 10_000, 13_000), ring);
++  check('two windows from distinct turns with mutual cosine >= 0.6 are ready early', resolver.isReady(201),
++    JSON.stringify(resolver.windowsFor(201)));
++  check('one log line when the lane first becomes ready, with the elapsed time since its first audio',
++    logs.length === 1 && logs[0].includes('csrc=201') && logs[0].includes('rule=early') && logs[0].includes('elapsedSec=13.0'),
++    JSON.stringify(logs));
++  const strict = make({ enrollIntervalMs: 0, enrollEarlyCohesion: 0.9 });
++  await strict.enroll(solo(201, 1, 0, 3000), ring);
++  await strict.enroll(solo(201, 3, 20_000, 23_000), ring);
++  check('two windows below the early-cohesion bar wait for the third (3-window rule)', !strict.isReady(201));
++  await strict.enroll(solo(201, 2, 10_000, 13_000), ring);
++  check('the third cohesive window makes it ready under the 3-window rule', strict.isReady(201));
++  const off = make({ enrollIntervalMs: 0, enrollEarlyCohesion: 1.01 });
++  await off.enroll(solo(201, 1, 0, 3000), ring);
++  await off.enroll(solo(201, 2, 10_000, 13_000), ring);
++  check('early readiness is an option (above 1 it never applies)', !off.isReady(201));
++}
++
++// ── winner enrollment: a resolved contest's audio joins the winner's references ──
++{
++  const { ring, resolver } = await enrolledPair();
++  const before = resolver.windowsFor(201).length;
++  speak(ring, withFormant(A, 0.03), 100_000, 102_000);
++  const decided = await resolver.resolve({ contest, sharedIntervals: [{ startMs: 100_000, endMs: 102_000 }] }, ring);
++  check('a resolved contest enrolls its audio into the winner lane',
++    decided.winnerCsrc === 201 && resolver.windowsFor(201).length === before + 1
++      && resolver.windowsFor(201).some((w) => w.startMs === 100_000) && resolver.health().enrollFromContest === 1,
++    JSON.stringify({ decided, windows: resolver.windowsFor(201) }));
++  check('the loser lane gains nothing', resolver.windowsFor(840).length === 3);
++  speak(ring, A, 110_000, 111_000);
++  await resolver.resolve({ contest, sharedIntervals: [{ startMs: 110_000, endMs: 111_000 }] }, ring);
++  check('a clip shorter than enrollMinSec decides but does not enroll', resolver.health().enrollFromContest === 1
++    && !resolver.windowsFor(201).some((w) => w.startMs === 110_000), JSON.stringify(resolver.windowsFor(201)));
++  resolver.noteContestInterval({ startMs: 100_500, endMs: 101_000 });
++  check('a later contest over that audio does not evict the contest-derived window',
++    resolver.windowsFor(201).some((w) => w.startMs === 100_000));
++
++  // With the early rule off, two windows are not enough; an abstained contest never enrolls.
++  clock = 0;
++  const slow = make({ enrollIntervalMs: 0, enrollEarlyCohesion: 1.01 });
++  const ring2 = new TeamsPcmRetention({ retainSec: 900 });
++  for (let turn = 0; turn < 3; turn++) {
++    speak(ring2, withFormant(A, 0.02 + turn * 0.01), turn * 10_000, turn * 10_000 + 3000);
++    speak(ring2, withFormant(B, 0.02 + turn * 0.01), turn * 10_000 + 5000, turn * 10_000 + 8000);
++    await slow.enroll(solo(201, turn, turn * 10_000, turn * 10_000 + 3000), ring2);
++    if (turn < 2) await slow.enroll(solo(840, turn, turn * 10_000 + 5000, turn * 10_000 + 8000), ring2);
++  }
++  check('a lane with two windows (early rule off) is not ready', slow.isReady(201) && !slow.isReady(840));
++  const outlier = make({ enrollIntervalMs: 0 });
++  for (let turn = 0; turn < 3; turn++) {
++    await outlier.enroll(solo(201, turn, turn * 10_000, turn * 10_000 + 3000), ring2);
++    await outlier.enroll(solo(840, turn, turn * 10_000 + 5000, turn * 10_000 + 8000), ring2);
++  }
++  speak(ring2, C, 200_000, 202_000);
++  const lowSim = await outlier.resolve({ contest, sharedIntervals: [{ startMs: 200_000, endMs: 202_000 }] }, ring2);
++  check('an abstained contest never enrolls anything', lowSim.decision === 'abstain' && outlier.health().enrollFromContest === 0);
++}
++
++// ── short clips (0.8–1.2 s) decide only when the voices are clearly apart ──
++{
++  const { ring, resolver } = await enrolledPair();
++  speak(ring, A, 100_000, 101_000);
++  const clear = await resolver.resolve({ contest, sharedIntervals: [{ startMs: 100_000, endMs: 101_000 }] }, ring);
++  check('a clear 1.0 s clip decides with the default short-clip thresholds', clear.decision === 'winner'
++    && clear.winnerCsrc === 201, JSON.stringify(clear));
++  const tooShort = await resolver.resolve({ contest, sharedIntervals: [{ startMs: 100_000, endMs: 100_790 }] }, ring);
++  check('below 0.8 s still abstains', tooShort.reason === 'too-short', JSON.stringify(tooShort));
++
++  // Similar voices: margin ≈ 0.1 — enough for minMargin 0.05, not for a 0.15 short-clip margin.
++  const similar = await enrolledPair(A_LIKE);
++  const tuned = new TeamsSpeakerResolver({
++    embed: fakeEmbed, now: () => clock, enrollIntervalMs: 0, minMargin: 0.05, shortMinMargin: 0.15,
++  });
++  for (let turn = 0; turn < 3; turn++) {
++    await tuned.enroll(solo(201, turn, turn * 10_000, turn * 10_000 + 3000), similar.ring);
++    await tuned.enroll(solo(840, turn, turn * 10_000 + 5000, turn * 10_000 + 8000), similar.ring);
++  }
++  speak(similar.ring, A, 100_000, 102_000);
++  const shortClip = await tuned.resolve({ contest, sharedIntervals: [{ startMs: 100_000, endMs: 101_000 }] }, similar.ring);
++  const longClip = await tuned.resolve({ contest, sharedIntervals: [{ startMs: 100_000, endMs: 101_600 }] }, similar.ring);
++  check('a short clip needs the short-clip margin', shortClip.reason === 'low-margin'
++    && (shortClip.margin ?? 0) >= 0.05 && (shortClip.margin ?? 1) < 0.15, JSON.stringify(shortClip));
++  check('the same voices decide on a 1.6 s clip under the ordinary margin', longClip.decision === 'winner'
++    && longClip.winnerCsrc === 201, JSON.stringify(longClip));
++
++  const strictSim = new TeamsSpeakerResolver({ embed: fakeEmbed, now: () => clock, enrollIntervalMs: 0, shortMinSim: 0.999 });
++  for (let turn = 0; turn < 3; turn++) {
++    await strictSim.enroll(solo(201, turn, turn * 10_000, turn * 10_000 + 3000), ring);
++    await strictSim.enroll(solo(840, turn, turn * 10_000 + 5000, turn * 10_000 + 8000), ring);
++  }
++  speak(ring, withFormant(A, 0.05), 120_000, 122_000);
++  const shortSim = await strictSim.resolve({ contest, sharedIntervals: [{ startMs: 120_000, endMs: 121_000 }] }, ring);
++  const longSim = await strictSim.resolve({ contest, sharedIntervals: [{ startMs: 120_000, endMs: 122_000 }] }, ring);
++  check('a short clip needs the short-clip similarity floor', shortSim.reason === 'low-sim', JSON.stringify(shortSim));
++  check('the ordinary floor applies from 1.2 s', longSim.decision === 'winner', JSON.stringify(longSim));
++}
++
++// ── solo-route tracker ──
++{
++  const tracker = new TeamsSoloRouteTracker({ settleMs: 1000, edgeGuardMs: 500, runEdgeTrimMs: 100 });
++  const route = (csrcs: number[], startMs: number, endMs: number, backfilled = false) => {
++    for (let ts = startMs; ts < endMs; ts += 100) for (const csrc of csrcs) tracker.recordFrame(csrc, ts, ts + 100, backfilled);
++  };
++  route([201], 0, 5000);
++  check('nothing is judged before it settles', tracker.advance(800).length === 0);
++  const open = tracker.advance(4000);
++  check('an open solo run is offered while it grows', open.length === 1 && !open[0].closed && open[0].csrc === 201
++    && open[0].startMs === 100 && open[0].endMs === 3000, JSON.stringify(open));
++  tracker.recordEdge(840, 5000);
++  route([201, 840], 5000, 7000);
++  route([201], 7000, 12_000);
++  tracker.recordEdge(840, 7000);
++  const closed = tracker.advance(13_000).filter((interval) => interval.closed);
++  check('overlap ends a solo run; the other CSRC\'s edges are guarded out of both runs',
++    closed.length === 1 && closed[0].startMs === 100 && closed[0].endMs === 4500, JSON.stringify(closed));
++  const next = tracker.advance(13_000).filter((interval) => !interval.closed);
++  check('the solo run after the overlap starts past the edge guard',
++    next[0]?.startMs === 7500 && next[0]?.endMs === 12_000 && next[0].runId !== closed[0].runId, JSON.stringify(next));
++  route([301], 20_000, 21_000, true);
++  route([301], 21_000, 24_000);
++  const after = tracker.advance(30_000);
++  check('backfilled onset frames are never solo evidence; a silent gap closes runs by time',
++    after.some((i) => i.csrc === 201 && i.closed && i.endMs === 11_900)
++      && after.some((i) => i.csrc === 301 && i.closed && i.startMs === 21_100 && i.endMs === 23_900), JSON.stringify(after));
++  tracker.recordEdge(840, 40_000);   // a suppressed flicker: an edge but no routed frames
++  route([201], 38_000, 43_000);
++  const flicker = tracker.advance(50_000).filter((i) => i.csrc === 201);
++  check('a flicker edge of another CSRC splits the solo run around its guard',
++    flicker.length === 2 && flicker[0].endMs === 39_500 && flicker[1].startMs === 40_500
++      && flicker[0].runId === flicker[1].runId, JSON.stringify(flicker));
++}
++
++if (failed > 0) process.exit(1);
++console.log('\n✅ Teams speaker centroids: clean enrollment, decide only on floor + margin, abstain otherwise.');
+diff --git a/core/meetings/modules/mixed-pipeline/src/teams-speaker-centroids.ts b/core/meetings/modules/mixed-pipeline/src/teams-speaker-centroids.ts
+new file mode 100644
+index 0000000..409fcb6
+--- /dev/null
++++ b/core/meetings/modules/mixed-pipeline/src/teams-speaker-centroids.ts
+@@ -0,0 +1,638 @@
++/**
++ * TeamsSpeakerResolver — session-local voice centroids for contested Teams phrases.
++ *
++ * Teams routes the same mixed PCM to every active CSRC lane, so two open microphones can produce
++ * the same confirmed words under two CSRCs (`TeamsWordContest`). Text and timing cannot say who
++ * spoke them; the voice can. This module is the acoustic resolver from
++ * ../TEAMS_CSRC_CONTESTED_TRANSCRIPTS.md:
++ *
++ *   enrollment  — clean solo-routed windows per CSRC → L2-normalised mean (the centroid), admitted
++ *                 only while every window agrees with the others (leave-one-out cohesion);
++ *   resolution  — the contested audio interval → one embedding → cosine against both centroids →
++ *                 a winner only on an absolute floor AND a margin, otherwise abstain.
++ *
++ * Pure logic: the embedder, the clock and the audio source are injected. Nothing here touches a
++ * transcript row; the pipeline applies a decision. Centroids are memory-only and meeting-local.
++ */
++import type { TeamsWordContest } from './teams-contested-word-marker.js';
++
++export interface TeamsPcmSource {
++  slice(startMs: number, endMs: number): Float32Array | null;
++}
++
++export interface TeamsInterval { startMs: number; endMs: number }
++
++/** A stretch where exactly one CSRC was routed live (no backfill, edges guarded). */
++export interface TeamsSoloInterval extends TeamsInterval {
++  csrc: number;
++  /** Identifies the solo run (one turn); at most one reference window is kept per run. */
++  runId: string;
++  /** False while the run is still open and may grow. */
++  closed: boolean;
++}
++
++/** Duck-typed marker for "the embedding service is not available on this deployment" (503/404). */
++export function isSpeakerEmbedUnavailable(error: unknown): boolean {
++  return !!error && typeof error === 'object'
++    && ((error as { speakerEmbedUnavailable?: unknown }).speakerEmbedUnavailable === true
++      || (error as { name?: unknown }).name === 'SpeakerEmbedUnavailable');
++}
++
++export interface TeamsSpeakerResolverOptions {
++  embed: (pcm: Float32Array) => Promise<Float32Array>;
++  /** Clock for the enrollment rate limit. Default Date.now. */
++  now?: () => number;
++  sampleRate?: number;
++  /** VEXA_SPEAKER_ENROLL_MIN_SEC: shortest admissible reference window. Default 1.5. */
++  enrollMinSec?: number;
++  /** A closed solo stretch up to this long is one window. Default 4.0. */
++  enrollMaxSec?: number;
++  /** Longer stretches are cut into windows of this length. Default 2.5. */
++  enrollWindowSec?: number;
++  /** VEXA_SPEAKER_ENROLL_WINDOWS: windows from distinct turns before a centroid is ready. Default 3. */
++  enrollWindows?: number;
++  /** Reference windows kept per CSRC. Default 12. */
++  enrollMaxWindows?: number;
++  /** VEXA_SPEAKER_ENROLL_MIN_COHESION: leave-one-out cosine floor. Default 0.35. */
++  enrollMinCohesion?: number;
++  /** VEXA_SPEAKER_ENROLL_EARLY_COHESION: two windows from distinct turns whose mutual cosine reaches
++   *  this already make a usable centroid (strong agreement). Default 0.6. */
++  enrollEarlyCohesion?: number;
++  /** VEXA_SPEAKER_ENROLL_INTERVAL_SEC × 1000: at most one enrollment embed per CSRC per this many ms.
++   *  Default 3000. */
++  enrollIntervalMs?: number;
++  /** A resolved contest's audio also enrolls the winner (subject to cohesion) when it is at least
++   *  enrollMinSec long. Default true. */
++  enrollFromWinners?: boolean;
++  /** Two windows closer than this are adjacent, not distinct turns. Default 2000. */
++  distinctTurnGapMs?: number;
++  /** RMS floor of a voiced 100 ms block (the GMeet buffer's silence floor). Default 0.0025. */
++  silenceRms?: number;
++  /** Fraction of a window's 100 ms blocks that must be voiced. Default 0.6. */
++  minVoicedFraction?: number;
++  /** VEXA_SPEAKER_MIN_CONTEST_SEC: shortest contested interval worth embedding (s). Default 0.8. */
++  minContestSec?: number;
++  /** Clips shorter than this (s) must clear the short-clip thresholds. Default 1.2. */
++  shortContestSec?: number;
++  /** VEXA_SPEAKER_MIN_SIM: the winner's cosine floor. Default 0.45. */
++  minSim?: number;
++  /** VEXA_SPEAKER_MIN_MARGIN: winner minus runner-up. Default 0.12. */
++  minMargin?: number;
++  /** Winner's cosine floor for a short clip. Default 0.5. */
++  shortMinSim?: number;
++  /** VEXA_SPEAKER_SHORT_MIN_MARGIN: margin floor for a short clip. Default 0.18. */
++  shortMinMargin?: number;
++  /** One-line warnings (never transcript text). */
++  log?: (line: string) => void;
++}
++
++export type TeamsSpeakerAbstainReason =
++  | 'disabled' | 'no-centroid' | 'too-short' | 'ring-miss' | 'embed-error' | 'low-sim' | 'low-margin';
++
++export interface TeamsSpeakerDecision {
++  decision: 'winner' | 'abstain';
++  winnerCsrc?: number;
++  winnerSegmentId?: string;
++  loserCsrc?: number;
++  loserSegmentId?: string;
++  /** Cosine of the contested embedding to each CSRC's centroid (null: no centroid / not embedded). */
++  sims: Record<number, number | null>;
++  margin?: number;
++  /** The audio interval that was (or would have been) embedded. */
++  audio?: TeamsInterval;
++  reason: 'resolved' | TeamsSpeakerAbstainReason;
++}
++
++export interface TeamsSpeakerResolveRequest {
++  contest: TeamsWordContest;
++  /** Where both CSRCs were routed together inside both rows' time span. */
++  sharedIntervals: TeamsInterval[];
++  /** Consensus word-time span of the contested phrase on each row, when word times exist. */
++  phraseIntervals?: TeamsInterval[];
++}
++
++export interface TeamsSpeakerHealth {
++  enabled: boolean;
++  lanesEnrolled: number;
++  enrollWindows: number;
++  enrollEmbeds: number;
++  enrollRejected: number;
++  contests: number;
++  resolved: number;
++  abstained: number;
++  retracted: number;
++  trimmed: number;
++  dropped: number;
++  embedErrors: number;
++  /** Reference windows taken from resolved contests' audio (winner lane). */
++  enrollFromContest: number;
++}
++
++export type TeamsEnrollOutcome =
++  | 'admitted' | 'disabled' | 'busy' | 'same-turn' | 'adjacent' | 'contested' | 'too-short' | 'wait'
++  | 'rate-limited' | 'ring-miss' | 'unvoiced' | 'embed-error' | 'outlier';
++
++interface ReferenceWindow extends TeamsInterval { runId: string; vector: Float32Array }
++
++interface Lane {
++  csrc: number;
++  windows: ReferenceWindow[];
++  centroid: Float32Array | null;
++  lastEmbedAtMs: number;
++  inFlight: boolean;
++  /** First routed audio of this CSRC (clock domain of `now`), for the readiness log. */
++  firstAudioMs?: number;
++  everReady: boolean;
++}
++
++export function l2normalize(vector: ArrayLike<number>): Float32Array {
++  let sum = 0;
++  for (let index = 0; index < vector.length; index++) sum += vector[index] * vector[index];
++  const norm = Math.sqrt(sum);
++  const out = new Float32Array(vector.length);
++  if (!(norm > 0)) return out;
++  for (let index = 0; index < vector.length; index++) out[index] = vector[index] / norm;
++  return out;
++}
++
++export function cosine(left: ArrayLike<number>, right: ArrayLike<number>): number {
++  if (left.length !== right.length || left.length === 0) return 0;
++  let dot = 0; let ll = 0; let rr = 0;
++  for (let index = 0; index < left.length; index++) {
++    dot += left[index] * right[index];
++    ll += left[index] * left[index];
++    rr += right[index] * right[index];
++  }
++  return ll > 0 && rr > 0 ? dot / Math.sqrt(ll * rr) : 0;
++}
++
++function meanNormalized(vectors: Float32Array[]): Float32Array | null {
++  if (!vectors.length) return null;
++  const sum = new Float32Array(vectors[0].length);
++  for (const vector of vectors) {
++    if (vector.length !== sum.length) continue;
++    for (let index = 0; index < sum.length; index++) sum[index] += vector[index];
++  }
++  return l2normalize(sum);
++}
++
++const overlaps = (left: TeamsInterval, right: TeamsInterval): boolean =>
++  left.startMs < right.endMs && right.startMs < left.endMs;
++
++export class TeamsSpeakerResolver {
++  private readonly embed: TeamsSpeakerResolverOptions['embed'];
++  private readonly now: () => number;
++  private readonly sampleRate: number;
++  private readonly enrollMinMs: number;
++  private readonly enrollMaxMs: number;
++  private readonly enrollWindowMs: number;
++  private readonly enrollWindows: number;
++  private readonly enrollMaxWindows: number;
++  private readonly enrollMinCohesion: number;
++  private readonly enrollEarlyCohesion: number;
++  private readonly enrollIntervalMs: number;
++  private readonly enrollFromWinners: boolean;
++  private readonly distinctTurnGapMs: number;
++  private readonly silenceRms: number;
++  private readonly minVoicedFraction: number;
++  private readonly minContestMs: number;
++  private readonly shortContestMs: number;
++  private readonly minSim: number;
++  private readonly minMargin: number;
++  private readonly shortMinSim: number;
++  private readonly shortMinMargin: number;
++  private readonly log: (line: string) => void;
++  private readonly lanes = new Map<number, Lane>();
++  private readonly contested: TeamsInterval[] = [];
++  private disabled = false;
++  private readonly counters = {
++    enrollEmbeds: 0, enrollRejected: 0, contests: 0, resolved: 0, abstained: 0,
++    retracted: 0, trimmed: 0, dropped: 0, embedErrors: 0, enrollFromContest: 0,
++  };
++
++  constructor(options: TeamsSpeakerResolverOptions) {
++    this.embed = options.embed;
++    this.now = options.now ?? Date.now;
++    this.sampleRate = options.sampleRate ?? 16_000;
++    this.enrollMinMs = (options.enrollMinSec ?? 1.5) * 1000;
++    this.enrollMaxMs = Math.max(this.enrollMinMs, (options.enrollMaxSec ?? 4.0) * 1000);
++    this.enrollWindowMs = Math.max(this.enrollMinMs, (options.enrollWindowSec ?? 2.5) * 1000);
++    this.enrollWindows = Math.max(1, Math.round(options.enrollWindows ?? 3));
++    this.enrollMaxWindows = Math.max(this.enrollWindows, Math.round(options.enrollMaxWindows ?? 12));
++    this.enrollMinCohesion = options.enrollMinCohesion ?? 0.35;
++    this.enrollEarlyCohesion = options.enrollEarlyCohesion ?? 0.6;
++    this.enrollIntervalMs = Math.max(0, options.enrollIntervalMs ?? 3000);
++    this.enrollFromWinners = options.enrollFromWinners ?? true;
++    this.distinctTurnGapMs = Math.max(0, options.distinctTurnGapMs ?? 2000);
++    this.silenceRms = options.silenceRms ?? 0.0025;
++    this.minVoicedFraction = options.minVoicedFraction ?? 0.6;
++    this.minContestMs = (options.minContestSec ?? 0.8) * 1000;
++    this.shortContestMs = (options.shortContestSec ?? 1.2) * 1000;
++    this.minSim = options.minSim ?? 0.45;
++    this.minMargin = options.minMargin ?? 0.12;
++    this.shortMinSim = Math.max(this.minSim, options.shortMinSim ?? 0.5);
++    this.shortMinMargin = Math.max(this.minMargin, options.shortMinMargin ?? 0.18);
++    this.log = options.log ?? (() => {});
++  }
++
++  get enabled(): boolean { return !this.disabled; }
++
++  /** Stop enrolling and resolving for the rest of the call (embedding service not available). */
++  disable(why: string): void {
++    if (this.disabled) return;
++    this.disabled = true;
++    this.log(`[teams-speaker] resolver disabled for this call: ${why}`);
++  }
++
++  isReady(csrc: number): boolean { return !!this.lanes.get(csrc)?.centroid; }
++
++  /** The first routed audio of a CSRC (only the first call counts); dates the readiness log line. */
++  noteLaneAudio(csrc: number, atMs: number = this.now()): void {
++    const lane = this.lane(csrc);
++    if (lane.firstAudioMs === undefined && Number.isFinite(atMs)) lane.firstAudioMs = atMs;
++  }
++
++  centroid(csrc: number): Float32Array | null { return this.lanes.get(csrc)?.centroid ?? null; }
++
++  /** Reference windows currently held for a CSRC (tests/telemetry). */
++  windowsFor(csrc: number): TeamsInterval[] {
++    return (this.lanes.get(csrc)?.windows ?? []).map(({ startMs, endMs }) => ({ startMs, endMs }));
++  }
++
++  /** A contested interval can never be a solo reference: refuse it and evict any solo window inside
++   *  it (windows taken from a resolved contest's audio are already known to be contested). */
++  noteContestInterval(interval: TeamsInterval): void {
++    if (!(interval.endMs > interval.startMs)) return;
++    this.contested.push({ ...interval });
++    if (this.contested.length > 256) this.contested.splice(0, this.contested.length - 256);
++    for (const lane of this.lanes.values()) {
++      const kept = lane.windows.filter((window) => window.runId.startsWith('contest:') || !overlaps(window, interval));
++      if (kept.length !== lane.windows.length) {
++        lane.windows = kept;
++        this.refreshCentroid(lane);
++      }
++    }
++  }
++
++  /** Offer one solo-routed interval for enrollment. Embeds at most one window from it. */
++  async enroll(interval: TeamsSoloInterval, audio: TeamsPcmSource): Promise<TeamsEnrollOutcome> {
++    if (this.disabled) return 'disabled';
++    const lane = this.lane(interval.csrc);
++    if (lane.inFlight) return 'busy';
++    if (lane.windows.some((window) => window.runId === interval.runId)) return 'same-turn';
++    const length = interval.endMs - interval.startMs;
++    if (length < this.enrollMinMs) return interval.closed ? this.reject('too-short') : 'wait';
++    if (!interval.closed && length < this.enrollWindowMs) return 'wait';
++    if (this.now() - lane.lastEmbedAtMs < this.enrollIntervalMs) return 'rate-limited';
++
++    const candidates: TeamsInterval[] = [];
++    if (interval.closed && length <= this.enrollMaxMs) {
++      candidates.push({ startMs: interval.startMs, endMs: interval.endMs });
++    } else {
++      for (let start = interval.startMs; start + this.enrollWindowMs <= interval.endMs; start += this.enrollWindowMs) {
++        candidates.push({ startMs: start, endMs: start + this.enrollWindowMs });
++      }
++    }
++    let sawContested = false; let sawAdjacent = false; let sawMiss = false;
++    let chosen: { window: TeamsInterval; pcm: Float32Array } | null = null;
++    for (const window of candidates) {
++      if (this.contested.some((contest) => overlaps(contest, window))) { sawContested = true; continue; }
++      if (lane.windows.some((kept) => window.startMs < kept.endMs + this.distinctTurnGapMs
++          && kept.startMs < window.endMs + this.distinctTurnGapMs)) { sawAdjacent = true; continue; }
++      const pcm = audio.slice(window.startMs, window.endMs);
++      if (!pcm) { sawMiss = true; continue; }
++      if (!this.voiced(pcm)) continue;
++      chosen = { window, pcm };
++      break;
++    }
++    if (!chosen) {
++      if (sawContested) return this.reject('contested');
++      if (sawAdjacent) return 'adjacent';
++      if (sawMiss) return this.reject('ring-miss');
++      return interval.closed ? this.reject('unvoiced') : 'wait';
++    }
++
++    lane.inFlight = true;
++    lane.lastEmbedAtMs = this.now();
++    this.counters.enrollEmbeds++;
++    let vector: Float32Array;
++    try {
++      vector = l2normalize(await this.embed(chosen.pcm));
++    } catch (error) {
++      this.onEmbedError(error);
++      return 'embed-error';
++    } finally {
++      lane.inFlight = false;
++    }
++    if (this.disabled) return 'disabled';
++    // Contest evidence may have arrived while the request was in flight.
++    if (this.contested.some((contest) => overlaps(contest, chosen!.window))) return this.reject('contested');
++    const entry: ReferenceWindow = { ...chosen.window, runId: interval.runId, vector };
++    lane.windows.push(entry);
++    this.prune(lane);
++    this.refreshCentroid(lane);
++    if (!lane.windows.includes(entry)) return this.reject('outlier');
++    return 'admitted';
++  }
++
++  /** Decide a contest from the voice in its shared audio, or abstain. Never throws. */
++  async resolve(request: TeamsSpeakerResolveRequest, audio: TeamsPcmSource): Promise<TeamsSpeakerDecision> {
++    this.counters.contests++;
++    const { contest } = request;
++    const left = contest.leftCsrc;
++    const right = contest.rightCsrc;
++    const sims: Record<number, number | null> = { [left]: null, [right]: null };
++    const interval = this.contestedInterval(request);
++    for (const shared of request.sharedIntervals) this.noteContestInterval(shared);
++    const abstain = (reason: TeamsSpeakerAbstainReason, extra: Partial<TeamsSpeakerDecision> = {}): TeamsSpeakerDecision => {
++      this.counters.abstained++;
++      return { decision: 'abstain', sims, reason, ...(interval ? { audio: interval } : {}), ...extra };
++    };
++    if (this.disabled) return abstain('disabled');
++    const leftCentroid = this.centroid(left);
++    const rightCentroid = this.centroid(right);
++    if (!leftCentroid || !rightCentroid) return abstain('no-centroid');
++    if (!interval || interval.endMs - interval.startMs < this.minContestMs) return abstain('too-short');
++    const pcm = audio.slice(interval.startMs, interval.endMs);
++    if (!pcm) return abstain('ring-miss');
++    let vector: Float32Array;
++    try {
++      vector = l2normalize(await this.embed(pcm));
++    } catch (error) {
++      this.onEmbedError(error);
++      return abstain(this.disabled ? 'disabled' : 'embed-error');
++    }
++    const leftSim = cosine(vector, leftCentroid);
++    const rightSim = cosine(vector, rightCentroid);
++    sims[left] = round3(leftSim);
++    sims[right] = round3(rightSim);
++    const leftWins = leftSim >= rightSim;
++    const best = leftWins ? leftSim : rightSim;
++    const margin = Math.abs(leftSim - rightSim);
++    // A short clip decides only when the voices are clearly apart.
++    const short = interval.endMs - interval.startMs < this.shortContestMs;
++    if (best < (short ? this.shortMinSim : this.minSim)) return abstain('low-sim', { margin: round3(margin) });
++    if (margin < (short ? this.shortMinMargin : this.minMargin)) return abstain('low-margin', { margin: round3(margin) });
++    this.counters.resolved++;
++    // The decided audio is the winner's voice: it may join the winner's references (cohesion still
++    // applies), which is what lets lanes that rarely speak alone tighten their centroid.
++    if (this.enrollFromWinners && interval.endMs - interval.startMs >= this.enrollMinMs) {
++      const lane = this.lane(leftWins ? left : right);
++      const near = lane.windows.some((kept) => interval.startMs < kept.endMs + this.distinctTurnGapMs
++        && kept.startMs < interval.endMs + this.distinctTurnGapMs);
++      if (!near) {
++        const entry: ReferenceWindow = { ...interval, runId: `contest:${contest.leftSegmentId}~${contest.rightSegmentId}`, vector };
++        lane.windows.push(entry);
++        this.prune(lane);
++        this.refreshCentroid(lane);
++        if (lane.windows.includes(entry)) this.counters.enrollFromContest++;
++      }
++    }
++    return {
++      decision: 'winner',
++      winnerCsrc: leftWins ? left : right,
++      winnerSegmentId: leftWins ? contest.leftSegmentId : contest.rightSegmentId,
++      loserCsrc: leftWins ? right : left,
++      loserSegmentId: leftWins ? contest.rightSegmentId : contest.leftSegmentId,
++      sims,
++      margin: round3(margin),
++      audio: interval,
++      reason: 'resolved',
++    };
++  }
++
++  /** The pipeline reports what it did with a winner decision. */
++  recordAction(action: 'trimmed' | 'retracted' | 'dropped'): void {
++    this.counters[action]++;
++  }
++
++  health(): TeamsSpeakerHealth {
++    let lanesEnrolled = 0; let enrollWindows = 0;
++    for (const lane of this.lanes.values()) {
++      if (lane.centroid) lanesEnrolled++;
++      enrollWindows += lane.windows.length;
++    }
++    return { enabled: !this.disabled, lanesEnrolled, enrollWindows, ...this.counters };
++  }
++
++  /** Meeting teardown: no centroid or reference survives the call. */
++  forget(): void {
++    this.lanes.clear();
++    this.contested.length = 0;
++  }
++
++  /**
++   * The audio to embed: the longest piece of the shared routed span, trimmed to the contested
++   * phrase's word-time span (the union over both rows) when word times exist.
++   */
++  contestedInterval(request: TeamsSpeakerResolveRequest): TeamsInterval | null {
++    const phrases = (request.phraseIntervals ?? [])
++      .filter((phrase) => Number.isFinite(phrase.startMs) && Number.isFinite(phrase.endMs) && phrase.endMs > phrase.startMs);
++    const phrase = phrases.length
++      ? { startMs: Math.min(...phrases.map((p) => p.startMs)), endMs: Math.max(...phrases.map((p) => p.endMs)) }
++      : null;
++    let best: TeamsInterval | null = null;
++    for (const shared of request.sharedIntervals) {
++      const piece = phrase
++        ? { startMs: Math.max(shared.startMs, phrase.startMs), endMs: Math.min(shared.endMs, phrase.endMs) }
++        : { ...shared };
++      if (!(piece.endMs > piece.startMs)) continue;
++      if (!best || piece.endMs - piece.startMs > best.endMs - best.startMs) best = piece;
++    }
++    return best;
++  }
++
++  private lane(csrc: number): Lane {
++    let lane = this.lanes.get(csrc);
++    if (!lane) {
++      lane = { csrc, windows: [], centroid: null, lastEmbedAtMs: Number.NEGATIVE_INFINITY, inFlight: false, everReady: false };
++      this.lanes.set(csrc, lane);
++    }
++    return lane;
++  }
++
++  private reject(outcome: TeamsEnrollOutcome): TeamsEnrollOutcome {
++    this.counters.enrollRejected++;
++    return outcome;
++  }
++
++  private onEmbedError(error: unknown): void {
++    if (isSpeakerEmbedUnavailable(error)) {
++      this.disable(`embedding service unavailable (${(error as Error)?.message ?? 'unavailable'})`);
++      return;
++    }
++    this.counters.embedErrors++;
++  }
++
++  /** Voiced: at least minVoicedFraction of its 100 ms blocks are above the silence floor. */
++  private voiced(pcm: Float32Array): boolean {
++    const block = Math.max(1, Math.round(this.sampleRate / 10));
++    let blocks = 0; let voiced = 0;
++    for (let start = 0; start + block <= pcm.length; start += block) {
++      let sum = 0;
++      for (let index = start; index < start + block; index++) sum += pcm[index] * pcm[index];
++      blocks++;
++      if (Math.sqrt(sum / block) >= this.silenceRms) voiced++;
++    }
++    return blocks > 0 && voiced / blocks >= this.minVoicedFraction;
++  }
++
++  /**
++   * Drop windows that disagree with the rest (leave-one-out cosine below the cohesion floor),
++   * worst first, then cap the bank by dropping the least cohesive window.
++   */
++  private prune(lane: Lane): void {
++    while (lane.windows.length >= 3) {
++      const scores = this.leaveOneOut(lane.windows);
++      let worst = 0;
++      for (let index = 1; index < scores.length; index++) if (scores[index] < scores[worst]) worst = index;
++      if (scores[worst] >= this.enrollMinCohesion && lane.windows.length <= this.enrollMaxWindows) return;
++      lane.windows.splice(worst, 1);
++    }
++    // Two disagreeing windows are both kept: a third decides which one is the outlier.
++  }
++
++  private leaveOneOut(windows: ReferenceWindow[]): number[] {
++    return windows.map((window, index) => {
++      const others = meanNormalized(windows.filter((_, other) => other !== index).map((w) => w.vector));
++      return others ? cosine(window.vector, others) : 0;
++    });
++  }
++
++  /**
++   * Ready at enrollWindows cohesive windows from distinct turns — or already at two when those two
++   * agree strongly (mutual cosine ≥ enrollEarlyCohesion).
++   */
++  private refreshCentroid(lane: Lane): void {
++    const pair = lane.windows.length === 2 ? cosine(lane.windows[0].vector, lane.windows[1].vector) : null;
++    const full = lane.windows.length >= this.enrollWindows && (pair === null || pair >= this.enrollMinCohesion);
++    const early = pair !== null && pair >= this.enrollEarlyCohesion;
++    lane.centroid = full || early ? meanNormalized(lane.windows.map((window) => window.vector)) : null;
++    if (lane.centroid && !lane.everReady) {
++      lane.everReady = true;
++      const elapsed = lane.firstAudioMs === undefined ? 'unknown' : ((this.now() - lane.firstAudioMs) / 1000).toFixed(1);
++      this.log(`[teams-speaker] centroid ready csrc=${lane.csrc} windows=${lane.windows.length}`
++        + ` rule=${full ? 'full' : 'early'} elapsedSec=${elapsed}`);
++    }
++  }
++}
++
++const round3 = (value: number): number => Math.round(value * 1000) / 1000;
++
++export interface TeamsSoloRouteTrackerOptions {
++  /** Frames are judged only once older than this (backfill and edges can still arrive). */
++  settleMs: number;
++  /** Exclude this much around every transport edge of ANOTHER CSRC (flicker hold). */
++  edgeGuardMs: number;
++  /** Trim each solo run's own start/end by this much. Default 250. */
++  runEdgeTrimMs?: number;
++  /** Frames this close are one continuous run. Default 60. */
++  joinGapMs?: number;
++}
++
++interface Slot { startMs: number; endMs: number; csrcs: Set<number>; backfilled: boolean }
++interface Run { csrc: number; seq: number; startMs: number; endMs: number }
++
++/**
++ * Derives solo-routed intervals from what the channelizer actually routed: a frame counts only
++ * when exactly one CSRC received it live (not from onset lookback/backfill), and every transport
++ * edge of another CSRC — including a flicker the channelizer suppressed — is guarded out.
++ */
++export class TeamsSoloRouteTracker {
++  private readonly settleMs: number;
++  private readonly edgeGuardMs: number;
++  private readonly runEdgeTrimMs: number;
++  private readonly joinGapMs: number;
++  private readonly slots = new Map<number, Slot>();
++  private readonly edges: Array<{ csrc: number; tMs: number }> = [];
++  private run: Run | null = null;
++  private runSeq = 0;
++  private finalizedToMs = Number.NEGATIVE_INFINITY;
++
++  constructor(options: TeamsSoloRouteTrackerOptions) {
++    this.settleMs = Math.max(0, options.settleMs);
++    this.edgeGuardMs = Math.max(0, options.edgeGuardMs);
++    this.runEdgeTrimMs = Math.max(0, options.runEdgeTrimMs ?? 250);
++    this.joinGapMs = Math.max(0, options.joinGapMs ?? 60);
++  }
++
++  recordFrame(csrc: number, startMs: number, endMs: number, backfilled: boolean): void {
++    if (!Number.isFinite(startMs) || !(endMs > startMs)) return;
++    let slot = this.slots.get(startMs);
++    if (!slot) {
++      // A frame for an already-judged instant can only be backfill; the run it would taint is
++      // already emitted, so record nothing rather than reopen history.
++      if (startMs < this.finalizedToMs) return;
++      slot = { startMs, endMs, csrcs: new Set(), backfilled: false };
++      this.slots.set(startMs, slot);
++    }
++    slot.csrcs.add(csrc);
++    if (backfilled) slot.backfilled = true;
++  }
++
++  recordEdge(csrc: number, tMs: number): void {
++    if (Number.isFinite(tMs)) this.edges.push({ csrc, tMs });
++  }
++
++  /**
++   * Judge every frame older than nowMs − settleMs. Returns the solo intervals of runs that closed
++   * now, plus the admissible part of the still-open run.
++   */
++  advance(nowMs: number): TeamsSoloInterval[] {
++    const horizon = nowMs - this.settleMs;
++    const ready = [...this.slots.values()].filter((slot) => slot.endMs <= horizon)
++      .sort((left, right) => left.startMs - right.startMs);
++    const out: TeamsSoloInterval[] = [];
++    for (const slot of ready) {
++      this.slots.delete(slot.startMs);
++      this.finalizedToMs = Math.max(this.finalizedToMs, slot.endMs);
++      const solo = slot.csrcs.size === 1 && !slot.backfilled ? [...slot.csrcs][0] : undefined;
++      const run = this.run;
++      if (run && solo === run.csrc && slot.startMs <= run.endMs + this.joinGapMs) {
++        run.endMs = Math.max(run.endMs, slot.endMs);
++        continue;
++      }
++      if (run) out.push(...this.pieces(run, true));
++      this.run = solo === undefined ? null : { csrc: solo, seq: ++this.runSeq, startMs: slot.startMs, endMs: slot.endMs };
++    }
++    // A run whose next frame never came (silence: nothing routed) is closed by time — unless a
++    // routed frame that continues it is still waiting to be judged.
++    const run = this.run;
++    if (run && run.endMs + this.joinGapMs < horizon
++        && ![...this.slots.values()].some((slot) => slot.startMs <= run.endMs + this.joinGapMs)) {
++      out.push(...this.pieces(run, true));
++      this.run = null;
++    }
++    if (this.run) out.push(...this.pieces(this.run, false));
++    const floor = horizon - 120_000;
++    while (this.edges.length && this.edges[0].tMs < floor) this.edges.shift();
++    return out;
++  }
++
++  private pieces(run: Run, closed: boolean): TeamsSoloInterval[] {
++    let pieces: TeamsInterval[] = [{
++      startMs: run.startMs + this.runEdgeTrimMs,
++      endMs: closed ? run.endMs - this.runEdgeTrimMs : run.endMs,
++    }];
++    for (const edge of this.edges) {
++      if (edge.csrc === run.csrc) continue;
++      const guard = { startMs: edge.tMs - this.edgeGuardMs, endMs: edge.tMs + this.edgeGuardMs };
++      pieces = pieces.flatMap((piece) => {
++        if (!overlaps(piece, guard)) return [piece];
++        const split: TeamsInterval[] = [];
++        if (guard.startMs > piece.startMs) split.push({ startMs: piece.startMs, endMs: guard.startMs });
++        if (guard.endMs < piece.endMs) split.push({ startMs: guard.endMs, endMs: piece.endMs });
++        return split;
++      });
++    }
++    pieces = pieces.filter((piece) => piece.endMs > piece.startMs);
++    const last = pieces.length - 1;
++    return pieces.map((piece, index) => ({
++      csrc: run.csrc,
++      runId: `${run.csrc}:${run.seq}`,
++      startMs: piece.startMs,
++      endMs: piece.endMs,
++      closed: closed || index < last,
++    }));
++  }
++}
+diff --git a/core/meetings/modules/mixed-pipeline/src/teams-speaker-pipeline.test.ts b/core/meetings/modules/mixed-pipeline/src/teams-speaker-pipeline.test.ts
+new file mode 100644
+index 0000000..e4d5109
+--- /dev/null
++++ b/core/meetings/modules/mixed-pipeline/src/teams-speaker-pipeline.test.ts
+@@ -0,0 +1,250 @@
++/**
++ * The speaker-centroid resolver inside the real Teams pipeline: three solo turns per CSRC enroll
++ * both voices, then both CSRCs are routed the same mixed audio and confirm the same phrase. The
++ * resolver decides from the voice in that shared audio (trim / retract), or abstains (crosstalk),
++ * and without the option the pipeline behaves exactly as before.
++ */
++import {
++  removeTeamsTokenRange,
++  TeamsCsrcGmeetPipeline,
++  type TeamsCsrcTranscriptSegment,
++  type TeamsSpeakerDecisionEvent,
++} from './teams-csrc-gmeet-pipeline.js';
++
++let failed = 0;
++const check = (name: string, condition: boolean, detail = ''): void => {
++  console.log(`  ${condition ? '✅' : '❌'} ${name}${condition ? '' : ` — ${detail}`}`);
++  if (!condition) failed++;
++};
++
++// Fake embedder (see teams-speaker-centroids.test.ts): power share in five bands; a voice is one
++// dominant band, two strong bands is a mixture on its own axis, far from both voices.
++const SR = 16_000;
++const BANDS = [180, 260, 340, 420, 500];
++type Voice = Array<[number, number]>;
++const A: Voice = [[180, 0.1], [340, 0.03]];
++const B: Voice = [[260, 0.1], [420, 0.03]];
++const MIX: Voice = [...A, ...B];
++function goertzel(pcm: Float32Array, frequency: number): number {
++  const coefficient = 2 * Math.cos((2 * Math.PI * frequency) / SR);
++  let s1 = 0; let s2 = 0;
++  for (let index = 0; index < pcm.length; index++) {
++    const s0 = pcm[index] + coefficient * s1 - s2;
++    s2 = s1; s1 = s0;
++  }
++  return s1 * s1 + s2 * s2 - coefficient * s1 * s2;
++}
++let embeds = 0;
++async function fakeEmbed(pcm: Float32Array): Promise<Float32Array> {
++  embeds++;
++  const vector = new Float32Array(BANDS.length + 2);
++  const powers = BANDS.map((frequency) => goertzel(pcm, frequency));
++  const total = powers.reduce((sum, value) => sum + value, 0);
++  if (!(total > 1e-6)) { vector[BANDS.length + 1] = 1; return vector; }
++  const shares = powers.map((value) => value / total);
++  if (shares.filter((share) => share > 0.25).length >= 2) { vector[BANDS.length] = 1; return vector; }
++  shares.forEach((share, index) => { vector[index] = Math.sqrt(share); });
++  return vector;
++}
++const frame = (voice: Voice, tsMs: number): Float32Array => {
++  const pcm = new Float32Array(8000);
++  for (let index = 0; index < pcm.length; index++) {
++    const t = tsMs / 1000 + index / SR;
++    for (const [frequency, amplitude] of voice) pcm[index] += amplitude * Math.sin(2 * Math.PI * frequency * t);
++  }
++  return pcm;
++};
++
++const LEFT = 'ask amazing amazing like really good';
++interface Scenario {
++  speaker: boolean;
++  contestVoice: Voice;
++  rightText: string;
++  /** Hold the contest's embedding until the test releases it. */
++  gate?: Promise<void>;
++  onContestEmbed?: () => void;
++}
++
++async function run(scenario: Scenario) {
++  let now = 0;
++  let contestPhase = false;
++  let held = false;
++  const durable = new Map<string, TeamsCsrcTranscriptSegment>();
++  const callbacks: TeamsCsrcTranscriptSegment[] = [];
++  const decisions: TeamsSpeakerDecisionEvent[] = [];
++  const pipeline = new TeamsCsrcGmeetPipeline({
++    lookbackMs: 0,
++    flickerHoldMs: 0,
++    onsetGapMs: 1000,
++    buffer: { scheduleSubmissions: false, now: () => now, silenceRmsThreshold: 0 },
++    onSegment: (segment) => {
++      callbacks.push({ ...segment });
++      if (!segment.completed && !segment.text.trim()) durable.delete(segment.segmentId);
++      else durable.set(segment.segmentId, segment);
++    },
++    transcribe: async (_audio, _prompt, context) => {
++      // Turns 1-3 of each CSRC are its solo turns; turn 4 is the shared (contested) one.
++      const contested = Number(context?.sourceKey.split(':')[1]) >= 4;
++      const text = !contested
++        ? (context?.csrc === 201 ? 'alpha bravo charlie' : 'delta echo foxtrot')
++        : context?.csrc === 201 ? LEFT : scenario.rightText;
++      const parts = text.split(/\s+/);
++      return {
++        text, language: 'en', duration: 4,
++        segments: [{
++          text, start: 0, end: parts.length * 0.4,
++          words: parts.map((word, index) => ({ word, start: index * 0.4, end: (index + 0.8) * 0.4, probability: 0.99 })),
++        }],
++      };
++    },
++    ...(scenario.speaker ? {
++      speaker: {
++        now: () => now,
++        edgeGuardMs: 300,
++        onDecision: (event: TeamsSpeakerDecisionEvent) => decisions.push(event),
++        embed: async (pcm: Float32Array) => {
++          if (contestPhase && scenario.gate && !held && (pipeline.health().speaker?.contests ?? 0) >= 1) {
++            held = true;
++            scenario.onContestEmbed?.();
++            await scenario.gate;
++          }
++          return fakeEmbed(pcm);
++        },
++      },
++    } : {}),
++  });
++  const speak = async (csrcs: number[], voice: Voice, startMs: number, endMs: number) => {
++    for (const csrc of csrcs) pipeline.recordTransportEvent({ csrc, active: true, tMs: startMs });
++    for (let ts = startMs; ts < endMs; ts += 500) {
++      now = ts;
++      pipeline.feedMixedAudio(frame(voice, ts), ts);
++      // Frames arrive from capture callbacks: the event loop turns between them.
++      await new Promise((resolve) => setImmediate(resolve));
++    }
++    now = endMs;
++  };
++  const silence = (csrcs: number[], tMs: number) => {
++    for (const csrc of csrcs) pipeline.recordTransportEvent({ csrc, active: false, tMs });
++  };
++  // Three solo turns each, 12 s apart per CSRC (outside the 10 s enrollment rate limit).
++  for (let turn = 0; turn < 3; turn++) {
++    await speak([201], A, turn * 12_000, turn * 12_000 + 3000); silence([201], turn * 12_000 + 3000);
++    await speak([840], B, turn * 12_000 + 6000, turn * 12_000 + 9000); silence([840], turn * 12_000 + 9000);
++  }
++  // Both microphones open; the same mixed audio goes to both lanes.
++  contestPhase = true;
++  await speak([201, 840], scenario.contestVoice, 36_000, 40_000);
++  await pipeline.requestTranscription(201);
++  await pipeline.requestTranscription(840);
++  await speak([201, 840], scenario.contestVoice, 40_000, 42_000);
++  await pipeline.requestTranscription(201);
++  await pipeline.requestTranscription(840);
++  return { pipeline, durable, callbacks, decisions, settle: () => pipeline.settleSpeaker() };
++}
++
++const completedText = (durable: Map<string, TeamsCsrcTranscriptSegment>, csrc: number) =>
++  [...durable.values()].filter((row) => row.csrc === csrc && row.completed).map((row) => row.text);
++
++// ── 1) A speaks under both lanes; 840's row also holds its own word → trimmed ──
++{
++  const r = await run({ speaker: true, contestVoice: A, rightText: 'amazing amazing like really good answer' });
++  await r.settle();
++  const health = r.pipeline.health();
++  check('both lanes enrolled from their solo turns', health.speaker?.lanesEnrolled === 2, JSON.stringify(health.speaker));
++  check('one decision line, for CSRC 201, trimming 840\'s row',
++    r.decisions.length === 1 && r.decisions[0].decision === 'winner' && r.decisions[0].winnerCsrc === 201
++      && r.decisions[0].action === 'trimmed' && r.decisions[0].loserCsrc === 840, JSON.stringify(r.decisions));
++  check('the decision line carries no transcript text',
++    !JSON.stringify(r.decisions).includes('amazing') && !JSON.stringify(r.decisions).includes('answer'),
++    JSON.stringify(r.decisions));
++  check('the winner\'s row is untouched', completedText(r.durable, 201).includes(LEFT), JSON.stringify(completedText(r.durable, 201)));
++  const loser = [...r.durable.values()].find((row) => row.csrc === 840 && row.segmentId === r.decisions[0]?.loserSegmentId);
++  check('the loser keeps only its own words, re-published under the same id as completed',
++    loser?.text === 'answer' && loser.completed, JSON.stringify(loser));
++  check('the contested words were removed from the loser via an ordinary upsert, not a retraction',
++    r.callbacks.some((cb) => cb.segmentId === loser?.segmentId && cb.text === 'answer' && cb.completed)
++      && !r.callbacks.some((cb) => cb.segmentId === loser?.segmentId && !cb.text), JSON.stringify(r.callbacks));
++  check('health counts the contest, the resolution and the trim; the pair is no longer contested',
++    health.speaker?.resolved === 1 && health.speaker?.trimmed === 1 && health.speaker?.contests === 1
++      && health.contestedPairs === 0, JSON.stringify(health));
++  await r.pipeline.dispose();
++  check('teardown forgets the centroids', r.pipeline.health().speaker?.lanesEnrolled === 0,
++    JSON.stringify(r.pipeline.health().speaker));
++}
++
++// ── 2) the loser's row is nothing but the contested phrase → retracted ──
++{
++  const r = await run({ speaker: true, contestVoice: A, rightText: 'amazing amazing like really good' });
++  await r.settle();
++  const decision = r.decisions[0];
++  check('a loser with nothing left is retracted', r.decisions.length === 1 && decision.action === 'retracted'
++    && decision.winnerCsrc === 201, JSON.stringify(r.decisions));
++  check('the retraction goes through the existing empty-draft port (text "", completed false)',
++    r.callbacks.some((cb) => cb.segmentId === decision?.loserSegmentId && cb.text === '' && !cb.completed)
++      && !r.durable.has(decision?.loserSegmentId ?? ''), JSON.stringify(r.callbacks.slice(-4)));
++  check('only the winner\'s row remains for the phrase', completedText(r.durable, 201).includes(LEFT)
++    && !completedText(r.durable, 840).some((text) => text.includes('amazing')), JSON.stringify([...r.durable.values()]));
++  check('health counts the retraction', r.pipeline.health().speaker?.retracted === 1, JSON.stringify(r.pipeline.health().speaker));
++  await r.pipeline.dispose();
++}
++
++// ── 3) both really talking (a mixture) → abstain, both rows exactly as today ──
++{
++  const r = await run({ speaker: true, contestVoice: MIX, rightText: 'amazing amazing like really good answer' });
++  await r.settle();
++  check('crosstalk abstains with one decision line', r.decisions.length === 1 && r.decisions[0].decision === 'abstain'
++    && r.decisions[0].action === 'none' && r.decisions[0].reason === 'low-sim', JSON.stringify(r.decisions));
++  check('both rows stay verbatim on abstain', completedText(r.durable, 201).includes(LEFT)
++    && completedText(r.durable, 840).includes('amazing amazing like really good answer'), JSON.stringify([...r.durable.values()]));
++  check('the unresolved pair is still counted', r.pipeline.health().contestedPairs === 1
++    && r.pipeline.health().speaker?.abstained === 1, JSON.stringify(r.pipeline.health()));
++  await r.pipeline.dispose();
++}
++
++// ── 4) no resolver → exactly today's behaviour ──
++{
++  embeds = 0;
++  const r = await run({ speaker: false, contestVoice: A, rightText: 'amazing amazing like really good answer' });
++  await r.settle();
++  check('without the option nothing is embedded or decided', embeds === 0 && r.decisions.length === 0);
++  check('without the option both rows stay verbatim', completedText(r.durable, 201).includes(LEFT)
++    && completedText(r.durable, 840).includes('amazing amazing like really good answer'), JSON.stringify([...r.durable.values()]));
++  check('without the option health has no speaker block and still counts the pair',
++    r.pipeline.health().speaker === undefined && r.pipeline.health().contestedPairs === 1, JSON.stringify(r.pipeline.health()));
++  await r.pipeline.dispose();
++}
++
++// ── 5) a row retracted while the embedding is in flight → the decision is dropped ──
++{
++  let release!: () => void;
++  const gate = new Promise<void>((resolve) => { release = resolve; });
++  let waiting = 0;
++  const r = await run({
++    speaker: true, contestVoice: A, rightText: 'amazing amazing like really good answer', gate,
++    onContestEmbed: () => { waiting++; },
++  });
++  check('the contest resolution is single-flight while its embedding is pending', waiting === 1, String(waiting));
++  const rival = [...r.durable.values()].find((row) => row.sourceKey === 'csrc-840:4' && row.completed);
++  // The rival row disappears (the lane's own empty-draft path) before the decision lands.
++  (r.pipeline as unknown as { emit(segment: TeamsCsrcTranscriptSegment): void })
++    .emit({ ...rival!, text: '', completed: false });
++  release();
++  await r.settle();
++  check('a decision whose row vanished is dropped, never applied',
++    r.decisions.length === 1 && r.decisions[0].action === 'dropped'
++      && r.pipeline.health().speaker?.dropped === 1, JSON.stringify(r.decisions));
++  check('the winner is still untouched', completedText(r.durable, 201).includes(LEFT));
++  await r.pipeline.dispose();
++}
++
++// ── token-range removal ──
++check('trim keeps surrounding words and collapses whitespace',
++  removeTeamsTokenRange("it. It's not like plug and plug.", 1, 5) === 'it. plug.',
++  String(removeTeamsTokenRange("it. It's not like plug and plug.", 1, 5)));
++check('trim drops dangling leading punctuation', removeTeamsTokenRange('Really good, answer', 0, 2) === 'answer',
++  String(removeTeamsTokenRange('Really good, answer', 0, 2)));
++check('trim of every word is empty', removeTeamsTokenRange('Really good.', 0, 2) === '');
++check('a token range that no longer exists is null', removeTeamsTokenRange('one two', 1, 3) === null);
++
++if (failed > 0) process.exit(1);
++console.log('\n✅ Teams speaker resolver: trims or retracts only the loser, abstains on crosstalk, inert when absent.');
+diff --git a/core/meetings/modules/whisper/package.json b/core/meetings/modules/whisper/package.json
+index 3b0075e..2baa293 100644
+--- a/core/meetings/modules/whisper/package.json
++++ b/core/meetings/modules/whisper/package.json
+@@ -11,7 +11,7 @@
+   "files": ["dist"],
+   "scripts": {
+     "build": "tsc",
+-    "test": "tsx src/confidence.test.ts && tsx src/errors.test.ts && tsx src/model.test.ts && tsx src/url-guard.test.ts && tsx src/timeout.test.ts && tsx src/timeout-sizing.test.ts && tsx src/body-size.test.ts && tsx src/silent-segment.test.ts && tsx src/overload.test.ts && tsx src/confidence-filter.test.ts",
++    "test": "tsx src/confidence.test.ts && tsx src/errors.test.ts && tsx src/model.test.ts && tsx src/url-guard.test.ts && tsx src/timeout.test.ts && tsx src/timeout-sizing.test.ts && tsx src/body-size.test.ts && tsx src/silent-segment.test.ts && tsx src/overload.test.ts && tsx src/confidence-filter.test.ts && tsx src/speaker-embed-client.test.ts",
+     "check:isolation": "node scripts/check-isolation.js"
+   },
+   "devDependencies": {
+diff --git a/core/meetings/modules/whisper/src/index.ts b/core/meetings/modules/whisper/src/index.ts
+index e5918a8..e474573 100644
+--- a/core/meetings/modules/whisper/src/index.ts
++++ b/core/meetings/modules/whisper/src/index.ts
+@@ -19,6 +19,8 @@ export type {
+   TranscriptionFaultKind,
+ } from './transcription-client.js';
+ export { SttGate, parseRetryAfter, bodySaysOverloaded } from './stt-gate.js';
++export { SpeakerEmbedClient, SpeakerEmbedError, SpeakerEmbedUnavailable } from './speaker-embed-client.js';
++export type { SpeakerEmbedClientConfig, SpeakerEmbedFaultKind } from './speaker-embed-client.js';
+ export type { SttPressure, SttGateConfig } from './stt-gate.js';
+ export { isLowConfidenceSegment, confidenceFilterFromEnv, STRICT_MIN_AVG_LOGPROB, STRICT_MIN_AUDIO_SEC } from './confidence.js';
+ export type { ConfidenceFilterMode } from './confidence.js';
+diff --git a/core/meetings/modules/whisper/src/speaker-embed-client.test.ts b/core/meetings/modules/whisper/src/speaker-embed-client.test.ts
+new file mode 100644
+index 0000000..4ffb06d
+--- /dev/null
++++ b/core/meetings/modules/whisper/src/speaker-embed-client.test.ts
+@@ -0,0 +1,107 @@
++/**
++ * Speaker-embedding egress: FLAC multipart upload with the STT bearer token, `{embeddings:[[…]]}`
++ * parsed to a Float32Array, 404/503 → SpeakerEmbedUnavailable (the resolver turns off for the
++ * call), everything else → an ordinary SpeakerEmbedError (counted, contest left undecided).
++ * Run: npx tsx src/speaker-embed-client.test.ts
++ */
++/** The duck-typed marker @vexa/mixed-pipeline's resolver checks (isSpeakerEmbedUnavailable). */
++const isSpeakerEmbedUnavailableShape = (e: unknown) => (e as { speakerEmbedUnavailable?: unknown })?.speakerEmbedUnavailable === true;
++import { SpeakerEmbedClient, SpeakerEmbedError, SpeakerEmbedUnavailable } from './index.js';
++
++let failed = 0;
++const check = (name: string, cond: boolean, detail = '') => {
++  console.log(`  ${cond ? '✅' : '❌'} ${name}${cond ? '' : '  — ' + detail}`);
++  if (!cond) failed++;
++};
++async function errorOf(fn: () => Promise<unknown>): Promise<unknown> {
++  try { await fn(); return null; } catch (e) { return e; }
++}
++
++const pcm = new Float32Array(16_000).map((_, i) => 0.1 * Math.sin(i / 10));
++
++// ── success: the request shape and the parsed vector ──
++{
++  let seen: { url: string; init: RequestInit } | null = null;
++  const client = new SpeakerEmbedClient({
++    url: 'http://stt.test/v1/speaker/embeddings',
++    apiToken: 'tok-123',
++    fetch: (async (url: string, init: RequestInit) => {
++      seen = { url: String(url), init };
++      return new Response(JSON.stringify({ model: 'm', dim: 3, embeddings: [[0.6, 0.8, 0]], durations: [1] }), { status: 200 });
++    }) as unknown as typeof fetch,
++  });
++  const vector = await client.embed(pcm);
++  check('returns embeddings[0] as a Float32Array', vector instanceof Float32Array && vector.length === 3
++    && Math.abs(vector[0] - 0.6) < 1e-6 && Math.abs(vector[1] - 0.8) < 1e-6, String(vector));
++  const s = seen as unknown as { url: string; init: RequestInit };
++  const headers = s.init.headers as Record<string, string>;
++  const body = s.init.body as Buffer;
++  check('POSTs to the embeddings URL', s.url === 'http://stt.test/v1/speaker/embeddings' && s.init.method === 'POST', s.url);
++  check('sends the STT bearer token', headers.Authorization === 'Bearer tok-123', JSON.stringify(headers));
++  check('multipart with a file part named "file" carrying FLAC',
++    /^multipart\/form-data; boundary=/.test(headers['Content-Type'])
++      && body.includes('name="file"; filename="audio.flac"') && body.includes('Content-Type: audio/flac')
++      && body.includes(Buffer.from('fLaC')), headers['Content-Type']);
++  check('FLAC is smaller than the 16-bit WAV of the same clip', client.lastBodyBytes < 32_000 + 44, String(client.lastBodyBytes));
++}
++
++// ── no token → no Authorization header ──
++{
++  let auth: string | undefined = 'unset';
++  const client = new SpeakerEmbedClient({
++    url: 'http://stt.test/v1/speaker/embeddings',
++    fetch: (async (_url: string, init: RequestInit) => {
++      auth = (init.headers as Record<string, string>).Authorization;
++      return new Response(JSON.stringify({ embeddings: [[1]] }), { status: 200 });
++    }) as unknown as typeof fetch,
++  });
++  await client.embed(pcm);
++  check('no token, no Authorization header', auth === undefined, String(auth));
++}
++
++const answering = (status: number, body = '') => new SpeakerEmbedClient({
++  url: 'http://stt.test/v1/speaker/embeddings',
++  fetch: (async () => new Response(body, { status })) as unknown as typeof fetch,
++});
++
++for (const status of [503, 404]) {
++  const e = await errorOf(() => answering(status, 'speaker model not configured').embed(pcm));
++  check(`${status} → SpeakerEmbedUnavailable (the resolver disables itself)`,
++    e instanceof SpeakerEmbedUnavailable && (e as SpeakerEmbedUnavailable).status === status
++      && isSpeakerEmbedUnavailableShape(e), String(e));
++}
++for (const status of [500, 502, 401]) {
++  const e = await errorOf(() => answering(status, 'boom').embed(pcm));
++  check(`${status} → an ordinary SpeakerEmbedError, not "unavailable"`,
++    e instanceof SpeakerEmbedError && (e as SpeakerEmbedError).kind === 'http' && !isSpeakerEmbedUnavailableShape(e), String(e));
++}
++{
++  const e = await errorOf(() => answering(200, 'not json').embed(pcm));
++  check('a non-JSON answer is a bad_response error', e instanceof SpeakerEmbedError && (e as SpeakerEmbedError).kind === 'bad_response', String(e));
++  const empty = await errorOf(() => answering(200, JSON.stringify({ embeddings: [] })).embed(pcm));
++  check('an answer without a vector is a bad_response error',
++    empty instanceof SpeakerEmbedError && (empty as SpeakerEmbedError).kind === 'bad_response', String(empty));
++  const nan = await errorOf(() => answering(200, JSON.stringify({ embeddings: [[1, 'x']] })).embed(pcm));
++  check('a vector with a non-number is a bad_response error', nan instanceof SpeakerEmbedError, String(nan));
++}
++{
++  const client = new SpeakerEmbedClient({
++    url: 'http://stt.test/v1/speaker/embeddings',
++    timeoutMs: 20,
++    fetch: ((_url: string, init: RequestInit) => new Promise((_, reject) => {
++      init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
++    })) as unknown as typeof fetch,
++  });
++  const e = await errorOf(() => client.embed(pcm));
++  check('a request past its timeout is aborted as an ordinary timeout error',
++    e instanceof SpeakerEmbedError && (e as SpeakerEmbedError).kind === 'timeout', String(e));
++  const network = new SpeakerEmbedClient({
++    url: 'http://stt.test/v1/speaker/embeddings',
++    fetch: (async () => { throw new TypeError('fetch failed'); }) as unknown as typeof fetch,
++  });
++  const n = await errorOf(() => network.embed(pcm));
++  check('a network failure is an ordinary network error', n instanceof SpeakerEmbedError && (n as SpeakerEmbedError).kind === 'network', String(n));
++}
++
++if (failed) { console.error(`\n❌ speaker-embed-client: ${failed} check(s) FAILED.`); process.exit(1); }
++console.log('\n✅ speaker-embed-client: FLAC upload with the STT token; 404/503 disable, other faults are counted.');
+diff --git a/core/meetings/modules/whisper/src/speaker-embed-client.ts b/core/meetings/modules/whisper/src/speaker-embed-client.ts
+new file mode 100644
+index 0000000..4a790f5
+--- /dev/null
++++ b/core/meetings/modules/whisper/src/speaker-embed-client.ts
+@@ -0,0 +1,113 @@
++/**
++ * Speaker-embedding egress — a PCM clip → one L2-normalised voice vector from the STT host's
++ * `POST /v1/speaker/embeddings` (same bearer token and FLAC multipart upload as transcription).
++ *
++ * Failure vocabulary the consumer acts on:
++ *   SpeakerEmbedUnavailable — 404/503: this deployment has no embedding service (or it is not
++ *                             configured). The Teams speaker resolver turns itself off for the call.
++ *   SpeakerEmbedError       — anything else (timeout, network, 5xx, bad response): counted by the
++ *                             consumer; the one contest/enrollment window is simply left undecided.
++ * No retries: a missed embedding costs one abstention, never transcript audio.
++ */
++import { encodeFlac } from './flac.js';
++
++export interface SpeakerEmbedClientConfig {
++  /** Full endpoint URL, e.g. "http://stt:8083/v1/speaker/embeddings". */
++  url: string;
++  /** Bearer token (the STT token). */
++  apiToken?: string;
++  /** Per-request timeout (ms). Default 15000. */
++  timeoutMs?: number;
++  /** Sample rate of the input PCM. Default 16000. */
++  sampleRate?: number;
++  /** Replaces global fetch (tests). */
++  fetch?: typeof fetch;
++}
++
++/** The embedding service is absent on this deployment (HTTP 404 / 503). */
++export class SpeakerEmbedUnavailable extends Error {
++  readonly speakerEmbedUnavailable = true as const;
++  constructor(readonly status: number, readonly detail?: string) {
++    super(`speaker embeddings unavailable (HTTP ${status})${detail ? `: ${detail.slice(0, 200)}` : ''}`);
++    this.name = 'SpeakerEmbedUnavailable';
++  }
++}
++
++export type SpeakerEmbedFaultKind = 'timeout' | 'network' | 'http' | 'bad_response';
++
++/** A transient or malformed embedding answer; the consumer counts it and moves on. */
++export class SpeakerEmbedError extends Error {
++  constructor(readonly kind: SpeakerEmbedFaultKind, readonly status?: number, detail?: string) {
++    super(`speaker embedding ${kind}${status ? ` (HTTP ${status})` : ''}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
++    this.name = 'SpeakerEmbedError';
++  }
++}
++
++export class SpeakerEmbedClient {
++  private readonly url: string;
++  private readonly apiToken: string | undefined;
++  private readonly timeoutMs: number;
++  private readonly sampleRate: number;
++  private readonly fetchImpl: typeof fetch;
++  /** Body bytes of the most recent request (observability and tests). */
++  lastBodyBytes = 0;
++
++  constructor(config: SpeakerEmbedClientConfig) {
++    this.url = config.url;
++    this.apiToken = config.apiToken;
++    this.timeoutMs = Math.max(1, config.timeoutMs ?? 15_000);
++    this.sampleRate = config.sampleRate ?? 16_000;
++    this.fetchImpl = config.fetch ?? ((input, init) => fetch(input, init));
++  }
++
++  /** One clip → one embedding vector. */
++  async embed(pcm: Float32Array): Promise<Float32Array> {
++    const boundary = `----VexaSpeaker${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
++    const audio = Buffer.from(encodeFlac(pcm, this.sampleRate));
++    const body = Buffer.concat([
++      Buffer.from(
++        `--${boundary}\r\n`
++        + 'Content-Disposition: form-data; name="file"; filename="audio.flac"\r\n'
++        + 'Content-Type: audio/flac\r\n\r\n',
++      ),
++      audio,
++      Buffer.from(`\r\n--${boundary}--\r\n`),
++    ]);
++    this.lastBodyBytes = body.length;
++    const headers: Record<string, string> = { 'Content-Type': `multipart/form-data; boundary=${boundary}` };
++    if (this.apiToken) headers.Authorization = `Bearer ${this.apiToken}`;
++
++    const controller = new AbortController();
++    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
++    let response: Response;
++    try {
++      response = await this.fetchImpl(this.url, { method: 'POST', headers, body, signal: controller.signal });
++    } catch (error) {
++      clearTimeout(timer);
++      const name = (error as { name?: string } | undefined)?.name;
++      throw new SpeakerEmbedError(name === 'AbortError' ? 'timeout' : 'network', undefined, (error as Error)?.message);
++    }
++    try {
++      if (response.status === 404 || response.status === 503) {
++        throw new SpeakerEmbedUnavailable(response.status, await response.text().catch(() => undefined));
++      }
++      if (!response.ok) {
++        throw new SpeakerEmbedError('http', response.status, await response.text().catch(() => undefined));
++      }
++      let data: unknown;
++      try { data = await response.json(); } catch (error) {
++        const name = (error as { name?: string } | undefined)?.name;
++        if (name === 'AbortError') throw new SpeakerEmbedError('timeout');
++        throw new SpeakerEmbedError('bad_response', response.status, 'not JSON');
++      }
++      const first = (data as { embeddings?: unknown })?.embeddings;
++      const vector = Array.isArray(first) ? first[0] : undefined;
++      if (!Array.isArray(vector) || vector.length === 0 || !vector.every((value) => typeof value === 'number' && Number.isFinite(value))) {
++        throw new SpeakerEmbedError('bad_response', response.status, 'no embeddings[0] vector');
++      }
++      return Float32Array.from(vector as number[]);
++    } finally {
++      clearTimeout(timer);
++    }
++  }
++}
+diff --git a/core/meetings/services/bot/Dockerfile b/core/meetings/services/bot/Dockerfile
+index b8e9106..207f52a 100644
+--- a/core/meetings/services/bot/Dockerfile
++++ b/core/meetings/services/bot/Dockerfile
+@@ -145,6 +145,24 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+     DISPLAY=:99 \
+     NODE_ENV=production
+ 
++# Teams speaker-centroid resolver (TEAMS_CSRC_CONTESTED_TRANSCRIPTS.md): image-baked tunables. The
++# runtime forwards only an explicit allowlist of env vars into bot containers and none of these is on
++# it, so a compose/.env value never reaches the bot: changing one means rebuilding this image. The
++# values equal the code defaults (the bot runs identically with none of them set). Kill switch:
++# VEXA_SPEAKER_EMBED=0. An empty VEXA_SPEAKER_EMBED_URL derives <STT origin>/v1/speaker/embeddings.
++ENV VEXA_SPEAKER_EMBED=1 \
++    VEXA_SPEAKER_EMBED_URL= \
++    VEXA_SPEAKER_RETAIN_SEC=90 \
++    VEXA_SPEAKER_ENROLL_MIN_SEC=1.5 \
++    VEXA_SPEAKER_ENROLL_INTERVAL_SEC=3 \
++    VEXA_SPEAKER_ENROLL_WINDOWS=3 \
++    VEXA_SPEAKER_ENROLL_MIN_COHESION=0.35 \
++    VEXA_SPEAKER_ENROLL_EARLY_COHESION=0.6 \
++    VEXA_SPEAKER_MIN_CONTEST_SEC=0.8 \
++    VEXA_SPEAKER_MIN_SIM=0.45 \
++    VEXA_SPEAKER_MIN_MARGIN=0.12 \
++    VEXA_SPEAKER_SHORT_MIN_MARGIN=0.18
++
+ # Which build this is. It is stamped into every captured-signal tape header and into each sidecar's
+ # mini-header, because a prod fixture outlives the deployment that produced it: the same observation
+ # ("the bot dropped the tail") means opposite things on either side of a fix, and a tape that cannot
+diff --git a/core/meetings/services/bot/package.json b/core/meetings/services/bot/package.json
+index d516615..6298eb7 100644
+--- a/core/meetings/services/bot/package.json
++++ b/core/meetings/services/bot/package.json
+@@ -9,7 +9,7 @@
+     "build": "tsc && node build-browser-utils.mjs",
+     "build:browser-utils": "node build-browser-utils.mjs",
+     "start": "tsx src/index.ts",
+-    "test": "tsx src/config.test.ts && tsx src/stt-faults.test.ts && tsx src/transcript-gaps.test.ts && tsx src/aloneness.test.ts && tsx src/orchestrator.test.ts && tsx src/signals.test.ts && tsx src/entrypoint.test.ts && tsx src/join-driver.test.ts && tsx src/join-evidence.test.ts && tsx src/join-screenshot.test.ts && tsx src/stress.test.ts && tsx src/adapters/lifecycle-http.test.ts && tsx src/adapters/transcript-redis.test.ts && tsx src/adapters/acts-redis.test.ts && tsx src/adapters/redis-lazy-connect.test.ts && tsx src/adapters/redis-terminal.test.ts && tsx src/adapters/voice-note-redis.test.ts && tsx src/voice-note.test.ts && tsx src/pipeline.test.ts && tsx src/transcription-language.test.ts && tsx src/speaker-hints.test.ts && tsx src/capture-bridge.boundary.test.ts && tsx src/navigation.boundary.test.ts && tsx src/meeting-navigation.test.ts && tsx src/meeting-navigation.boundary.test.ts && tsx src/teams-speaker-animation.boundary.test.ts && tsx src/live-pipeline.test.ts && tsx src/recording.test.ts && tsx src/telemetry.test.ts && tsx src/telemetry-recorder.test.ts && tsx src/signal-upload.test.ts && tsx src/session-writeback.test.ts && tsx src/session-restore.test.ts && tsx src/browser-session.test.ts && tsx src/replay.test.ts && tsx src/zoom-speaker-wiring.test.ts && tsx src/teams-caption-wiring.test.ts && tsx src/csrc-wiring.test.ts && tsx src/csrc-capture.boundary.test.ts && tsx src/teardown-sidecars.test.ts && tsx src/act-dispatch.test.ts && tsx src/gmeet-chat-wiring.test.ts && tsx mock/mock.test.ts && tsx src/call.test.ts && tsx src/adapters/livekit-room.test.ts && node --test runtime/native-meeting/test/*.test.mjs",
++    "test": "tsx src/config.test.ts && tsx src/speaker-embed-wiring.test.ts && tsx src/stt-faults.test.ts && tsx src/transcript-gaps.test.ts && tsx src/aloneness.test.ts && tsx src/orchestrator.test.ts && tsx src/signals.test.ts && tsx src/entrypoint.test.ts && tsx src/join-driver.test.ts && tsx src/join-evidence.test.ts && tsx src/join-screenshot.test.ts && tsx src/stress.test.ts && tsx src/adapters/lifecycle-http.test.ts && tsx src/adapters/transcript-redis.test.ts && tsx src/adapters/acts-redis.test.ts && tsx src/adapters/redis-lazy-connect.test.ts && tsx src/adapters/redis-terminal.test.ts && tsx src/adapters/voice-note-redis.test.ts && tsx src/voice-note.test.ts && tsx src/pipeline.test.ts && tsx src/transcription-language.test.ts && tsx src/speaker-hints.test.ts && tsx src/capture-bridge.boundary.test.ts && tsx src/navigation.boundary.test.ts && tsx src/meeting-navigation.test.ts && tsx src/meeting-navigation.boundary.test.ts && tsx src/teams-speaker-animation.boundary.test.ts && tsx src/live-pipeline.test.ts && tsx src/recording.test.ts && tsx src/telemetry.test.ts && tsx src/telemetry-recorder.test.ts && tsx src/signal-upload.test.ts && tsx src/session-writeback.test.ts && tsx src/session-restore.test.ts && tsx src/browser-session.test.ts && tsx src/replay.test.ts && tsx src/zoom-speaker-wiring.test.ts && tsx src/teams-caption-wiring.test.ts && tsx src/csrc-wiring.test.ts && tsx src/csrc-capture.boundary.test.ts && tsx src/teardown-sidecars.test.ts && tsx src/act-dispatch.test.ts && tsx src/gmeet-chat-wiring.test.ts && tsx mock/mock.test.ts && tsx src/call.test.ts && tsx src/adapters/livekit-room.test.ts && node --test runtime/native-meeting/test/*.test.mjs",
+     "replay": "tsx src/replay.test.ts",
+     "check:isolation": "node scripts/check-isolation.js",
+     "test:native-join": "node --test runtime/native-meeting/test/*.test.mjs"
+diff --git a/core/meetings/services/bot/src/config.ts b/core/meetings/services/bot/src/config.ts
+index f02bcb3..b4c0b87 100644
+--- a/core/meetings/services/bot/src/config.ts
++++ b/core/meetings/services/bot/src/config.ts
+@@ -272,3 +272,94 @@ export function speakerStreamConfigFromEnv(
+   }
+   return configured ? config : undefined;
+ }
++
++/** The speaker-embedding endpoint on the same host as the STT: its path replaced by
++ *  `/v1/speaker/embeddings` (query and fragment dropped). Undefined for an unparsable URL. */
++export function speakerEmbedUrlFromStt(sttUrl: string): string | undefined {
++  try {
++    const url = new URL(sttUrl);
++    url.pathname = '/v1/speaker/embeddings';
++    url.search = '';
++    url.hash = '';
++    return url.toString();
++  } catch {
++    return undefined;
++  }
++}
++
++/** Teams speaker-centroid resolver settings (TEAMS_CSRC_CONTESTED_TRANSCRIPTS.md, "Implementation"). */
++export interface SpeakerEmbedSettings {
++  url: string;
++  token?: string;
++  retainSec: number;
++  enrollMinSec: number;
++  enrollIntervalSec: number;
++  enrollWindows: number;
++  enrollMinCohesion: number;
++  enrollEarlyCohesion: number;
++  minContestSec: number;
++  minSim: number;
++  minMargin: number;
++  shortMinMargin: number;
++}
++
++/** The plan's defaults; every value works with no environment at all. */
++export const SPEAKER_EMBED_DEFAULTS = {
++  retainSec: 90,
++  enrollMinSec: 1.5,
++  enrollIntervalSec: 3,
++  enrollWindows: 3,
++  enrollMinCohesion: 0.35,
++  enrollEarlyCohesion: 0.6,
++  minContestSec: 0.8,
++  minSim: 0.45,
++  minMargin: 0.12,
++  shortMinMargin: 0.18,
++} as const;
++
++/**
++ * Whether (and how) the Teams lane resolves contested phrases by voice. On by default whenever the
++ * bot transcribes against a deployment STT; `VEXA_SPEAKER_EMBED=0` turns it off. A customer's own
++ * STT endpoint (transcriptionServiceOwner 'customer') is never sent the extra embedding requests.
++ * `VEXA_SPEAKER_EMBED_URL` overrides the derived endpoint; `VEXA_SPEAKER_*` override thresholds
++ * (invalid values are refused loudly and the default kept).
++ */
++export function speakerEmbedFromEnv(
++  inv: Pick<Invocation, 'transcribeEnabled' | 'transcriptionServiceUrl' | 'transcriptionServiceToken' | 'transcriptionServiceOwner'>,
++  env: NodeJS.ProcessEnv = process.env,
++  warn: (message: string) => void = (message) => console.warn(`[bot] ${message}`),
++): SpeakerEmbedSettings | null {
++  const flag = (env.VEXA_SPEAKER_EMBED ?? '').trim().toLowerCase();
++  if (['0', 'false', 'off', 'no'].includes(flag)) return null;
++  if (inv.transcribeEnabled === false || !inv.transcriptionServiceUrl) return null;
++  if (inv.transcriptionServiceOwner === 'customer') return null;
++  const override = (env.VEXA_SPEAKER_EMBED_URL ?? '').trim();
++  const url = override || speakerEmbedUrlFromStt(inv.transcriptionServiceUrl);
++  if (!url) {
++    warn('speaker embeddings: cannot derive an endpoint from the STT URL; resolver off');
++    return null;
++  }
++  const num = (key: string, fallback: number, ok: (value: number) => boolean): number => {
++    const raw = (env[key] ?? '').trim();
++    if (raw === '') return fallback;
++    const value = Number(raw);
++    if (Number.isFinite(value) && ok(value)) return value;
++    warn(`${key}=${JSON.stringify(raw)} is invalid; using ${fallback}`);
++    return fallback;
++  };
++  const unit = (value: number) => value >= 0 && value <= 1;
++  return {
++    url,
++    ...(inv.transcriptionServiceToken ? { token: inv.transcriptionServiceToken } : {}),
++    retainSec: num('VEXA_SPEAKER_RETAIN_SEC', SPEAKER_EMBED_DEFAULTS.retainSec, (v) => v >= 10 && v <= 600),
++    enrollMinSec: num('VEXA_SPEAKER_ENROLL_MIN_SEC', SPEAKER_EMBED_DEFAULTS.enrollMinSec, (v) => v >= 1 && v <= 4),
++    enrollIntervalSec: num('VEXA_SPEAKER_ENROLL_INTERVAL_SEC', SPEAKER_EMBED_DEFAULTS.enrollIntervalSec, (v) => v >= 0 && v <= 60),
++    enrollWindows: num('VEXA_SPEAKER_ENROLL_WINDOWS', SPEAKER_EMBED_DEFAULTS.enrollWindows, (v) => Number.isInteger(v) && v >= 2 && v <= 12),
++    enrollMinCohesion: num('VEXA_SPEAKER_ENROLL_MIN_COHESION', SPEAKER_EMBED_DEFAULTS.enrollMinCohesion, unit),
++    enrollEarlyCohesion: num('VEXA_SPEAKER_ENROLL_EARLY_COHESION', SPEAKER_EMBED_DEFAULTS.enrollEarlyCohesion, (v) => v >= 0 && v <= 1.01),
++    minContestSec: num('VEXA_SPEAKER_MIN_CONTEST_SEC', SPEAKER_EMBED_DEFAULTS.minContestSec, (v) => v >= 0.5 && v <= 5),
++    minSim: num('VEXA_SPEAKER_MIN_SIM', SPEAKER_EMBED_DEFAULTS.minSim, unit),
++    minMargin: num('VEXA_SPEAKER_MIN_MARGIN', SPEAKER_EMBED_DEFAULTS.minMargin, unit),
++    shortMinMargin: num('VEXA_SPEAKER_SHORT_MIN_MARGIN', SPEAKER_EMBED_DEFAULTS.shortMinMargin, unit),
++  };
++}
+diff --git a/core/meetings/services/bot/src/pipeline.ts b/core/meetings/services/bot/src/pipeline.ts
+index a00f684..25807c8 100644
+--- a/core/meetings/services/bot/src/pipeline.ts
++++ b/core/meetings/services/bot/src/pipeline.ts
+@@ -34,12 +34,18 @@ import {
+   type ChunkedTranscriberCallbacks,
+   type HintKind,
+   type TeamsCsrcGmeetPipelineOptions,
++  type TeamsCsrcSpeakerOptions,
+   type TeamsCsrcTranscriptSegment,
+   type TransportEvent,
+   type TurnSourceObservation,
+ } from '@vexa/mixed-pipeline';
+-import { TranscriptionClient, confidenceFilterFromEnv, type SttPressure, type TranscriptionResult } from '@vexa/transcribe-whisper';
+-import { isMixedLanePlatform, isPerTrackLanePlatform, reconfirmSecFromEnv, sttTimeoutMsFromEnv, type Invocation, type Platform } from './config.js';
++import {
++  SpeakerEmbedClient, TranscriptionClient, confidenceFilterFromEnv, type SttPressure, type TranscriptionResult,
++} from '@vexa/transcribe-whisper';
++import {
++  isMixedLanePlatform, isPerTrackLanePlatform, reconfirmSecFromEnv, speakerEmbedFromEnv, sttTimeoutMsFromEnv,
++  type Invocation, type Platform, type SpeakerEmbedSettings,
++} from './config.js';
+ import type { TranscriptSegment } from './contracts.js';
+ import type { Pipeline, TranscriptSink } from './ports.js';
+ import {
+@@ -336,9 +342,15 @@ function createTeamsBotPipeline(
+   onObservation?: (source: string, obs: Record<string, unknown>, tMs?: number) => void,
+   selfName?: string,
+   stopBudgetMs: number = STOP_TRANSCRIBE_BUDGET_MS,
++  speakerEmbed: SpeakerEmbedSettings | null = null,
++  createSpeakerEmbed: SpeakerEmbedFactory = defaultSpeakerEmbed,
+ ): BotPipeline {
+   const hintCounters: HintCounters = { received: 0, matched: 0, missed: 0 };
+   const reportError = onError ?? ((error: unknown) => console.error(`[bot] pipeline(teams-csrc): ${String(error)}`));
++  const speaker = speakerEmbed ? teamsSpeakerOptions(speakerEmbed, createSpeakerEmbed, onObservation) : undefined;
++  if (speakerEmbed) {
++    console.log(`[bot] teams speaker resolver on: ${speakerEmbed.url} ${JSON.stringify({ ...speakerEmbed, url: undefined, token: undefined })}`);
++  }
+ 
+   const transcriber = createTranscriber({
+     transcribe: (pcm, prompt) => transcribe(pcm, prompt),
+@@ -348,6 +360,7 @@ function createTeamsBotPipeline(
+     // Give up a window inside the stop budget, so it is reported missing on the terminal event.
+     finalPassMs: Math.max(0, stopBudgetMs - 5_000),
+     selfName,
++    ...(speaker ? { speaker } : {}),
+     onSegment: (segment) => {
+       const task = !segment.completed && !segment.text.trim()
+         ? sink.retract?.([segment.segmentId])
+@@ -380,6 +393,44 @@ function createTeamsBotPipeline(
+   };
+ }
+ 
++/** Builds the embedder the Teams speaker resolver calls; tests inject a fake. */
++export type SpeakerEmbedFactory = (settings: SpeakerEmbedSettings) => (pcm: Float32Array) => Promise<Float32Array>;
++
++const defaultSpeakerEmbed: SpeakerEmbedFactory = (settings) => {
++  const client = new SpeakerEmbedClient({ url: settings.url, apiToken: settings.token });
++  return (pcm) => client.embed(pcm);
++};
++
++/** Resolver options for the Teams lane: thresholds from settings, one `[teams-speaker]` line per
++ *  decision (ids, CSRCs, similarities, action — never text), also recorded as an observation. */
++export function teamsSpeakerOptions(
++  settings: SpeakerEmbedSettings,
++  createSpeakerEmbed: SpeakerEmbedFactory = defaultSpeakerEmbed,
++  onObservation?: (source: string, obs: Record<string, unknown>, tMs?: number) => void,
++): TeamsCsrcSpeakerOptions {
++  return {
++    embed: createSpeakerEmbed(settings),
++    retainSec: settings.retainSec,
++    enrollMinSec: settings.enrollMinSec,
++    enrollIntervalMs: settings.enrollIntervalSec * 1000,
++    enrollWindows: settings.enrollWindows,
++    enrollMinCohesion: settings.enrollMinCohesion,
++    enrollEarlyCohesion: settings.enrollEarlyCohesion,
++    minContestSec: settings.minContestSec,
++    minSim: settings.minSim,
++    minMargin: settings.minMargin,
++    shortMinMargin: settings.shortMinMargin,
++    // Status lines: "centroid ready" (with time since the lane's first audio) and "disabled".
++    log: (line) => console.log(line),
++    onDecision: (event) => {
++      console.log(`[teams-speaker] ${JSON.stringify(event)}`);
++      try {
++        onObservation?.('teams-speaker', { ...event }, event.audioEndMs);
++      } catch { /* diagnostics never break the transcript lane */ }
++    },
++  };
++}
++
+ /** Build the legacy mixed (Zoom/Jitsi) BotPipeline over @vexa/mixed-pipeline's ChunkedTranscriber.
+  *  ChunkedTranscriber.create is async (it constructs the pyannote segmenter), so the transcriber
+  *  is built on the first start()/feed; we lazily await it and queue nothing before it's ready
+@@ -554,6 +605,11 @@ export function createBotPipeline(
+     /** Teams-only CSRC/GMeet lane construction seam. It is separate from the legacy mixed factory
+      * so a test cannot accidentally prove Pyannote while production selects virtual channels. */
+     createTeamsTranscriber?: TeamsTranscriberFactory;
++    /** Teams speaker-centroid resolver settings. Undefined → `speakerEmbedFromEnv(inv)` (on whenever
++     *  the bot transcribes against a deployment STT); null → off. */
++    speakerEmbed?: SpeakerEmbedSettings | null;
++    /** Embedder construction seam for the resolver (tests). Default: SpeakerEmbedClient. */
++    createSpeakerEmbed?: SpeakerEmbedFactory;
+     /** Where the lane's own typed observations go (the turn-spine switch). Wired at the
+      *  composition root to the capture-signal recorder's observations sidecar. */
+     onObservation?: (source: string, obs: Record<string, unknown>, tMs?: number) => void;
+@@ -574,6 +630,8 @@ export function createBotPipeline(
+   if (inv.platform === 'teams') {
+     return createTeamsBotPipeline(
+       transcribe, sink, opts.onError, opts.createTeamsTranscriber, opts.onObservation, inv.botName, stopBudgetMs,
++      opts.speakerEmbed !== undefined ? opts.speakerEmbed : speakerEmbedFromEnv(inv),
++      opts.createSpeakerEmbed,
+     );
+   }
+   // Zoom rides the per-channel (gmeet) lane per-track; only Jitsi remains on the legacy mixed
+diff --git a/core/meetings/services/bot/src/speaker-embed-wiring.test.ts b/core/meetings/services/bot/src/speaker-embed-wiring.test.ts
+new file mode 100644
+index 0000000..cf4bfec
+--- /dev/null
++++ b/core/meetings/services/bot/src/speaker-embed-wiring.test.ts
+@@ -0,0 +1,166 @@
++/**
++ * Teams speaker-centroid resolver wiring: the embeddings URL is derived from the STT URL, every
++ * threshold has the plan's default with NO environment (the runtime forwards no VEXA_SPEAKER_*),
++ * VEXA_SPEAKER_* override them, VEXA_SPEAKER_EMBED=0 turns it off, and createBotPipeline hands the
++ * `speaker` option to the Teams CSRC lane. Run: npx tsx src/speaker-embed-wiring.test.ts
++ */
++import type { TeamsCsrcGmeetPipelineOptions, TeamsSpeakerDecisionEvent } from '@vexa/mixed-pipeline';
++import { SPEAKER_EMBED_DEFAULTS, speakerEmbedFromEnv, speakerEmbedUrlFromStt, type Invocation } from './config.js';
++import { createBotPipeline } from './pipeline.js';
++import type { TranscriptSink } from './ports.js';
++
++let failed = 0;
++const print = console.log.bind(console);
++const check = (name: string, cond: boolean, detail = '') => {
++  print(`  ${cond ? '✅' : '❌'} ${name}${cond ? '' : '  — ' + detail}`);
++  if (!cond) failed++;
++};
++
++// ── URL derivation ──
++check('a bare STT base URL gets the embeddings path',
++  speakerEmbedUrlFromStt('http://192.0.2.10:8083') === 'http://192.0.2.10:8083/v1/speaker/embeddings',
++  String(speakerEmbedUrlFromStt('http://192.0.2.10:8083')));
++check('the transcription path is replaced, query and fragment dropped',
++  speakerEmbedUrlFromStt('https://stt.example/v1/audio/transcriptions?x=1#f') === 'https://stt.example/v1/speaker/embeddings',
++  String(speakerEmbedUrlFromStt('https://stt.example/v1/audio/transcriptions?x=1#f')));
++check('a prefixed path is replaced as a whole',
++  speakerEmbedUrlFromStt('http://gw:80/stt/v1/audio/transcriptions') === 'http://gw/v1/speaker/embeddings',
++  String(speakerEmbedUrlFromStt('http://gw:80/stt/v1/audio/transcriptions')));
++check('an unparsable URL yields nothing', speakerEmbedUrlFromStt('not a url') === undefined);
++
++// ── env parsing ──
++const inv = { transcribeEnabled: true, transcriptionServiceUrl: 'http://stt:8083/v1/audio/transcriptions', transcriptionServiceToken: 'tok' };
++const warnings: string[] = [];
++const warn = (m: string) => warnings.push(m);
++{
++  const s = speakerEmbedFromEnv(inv, {}, warn);
++  check('zero env: on, derived URL, STT token, the plan\'s defaults',
++    !!s && s.url === 'http://stt:8083/v1/speaker/embeddings' && s.token === 'tok'
++      && s.retainSec === 90 && s.enrollMinSec === 1.5 && s.enrollIntervalSec === 3 && s.enrollWindows === 3
++      && s.enrollMinCohesion === 0.35 && s.enrollEarlyCohesion === 0.6 && s.minContestSec === 0.8
++      && s.minSim === 0.45 && s.minMargin === 0.12 && s.shortMinMargin === 0.18 && warnings.length === 0, JSON.stringify(s));
++  check('the defaults table matches the plan', JSON.stringify(SPEAKER_EMBED_DEFAULTS)
++    === JSON.stringify({
++      retainSec: 90, enrollMinSec: 1.5, enrollIntervalSec: 3, enrollWindows: 3, enrollMinCohesion: 0.35,
++      enrollEarlyCohesion: 0.6, minContestSec: 0.8, minSim: 0.45, minMargin: 0.12, shortMinMargin: 0.18,
++    }));
++  check('the image-baked env (the same defaults, flag 1) is identical to zero env', JSON.stringify(speakerEmbedFromEnv(inv, {
++    VEXA_SPEAKER_EMBED: '1', VEXA_SPEAKER_EMBED_URL: '', VEXA_SPEAKER_RETAIN_SEC: '90', VEXA_SPEAKER_ENROLL_MIN_SEC: '1.5',
++    VEXA_SPEAKER_ENROLL_INTERVAL_SEC: '3', VEXA_SPEAKER_ENROLL_WINDOWS: '3', VEXA_SPEAKER_ENROLL_MIN_COHESION: '0.35',
++    VEXA_SPEAKER_ENROLL_EARLY_COHESION: '0.6', VEXA_SPEAKER_MIN_CONTEST_SEC: '0.8', VEXA_SPEAKER_MIN_SIM: '0.45',
++    VEXA_SPEAKER_MIN_MARGIN: '0.12', VEXA_SPEAKER_SHORT_MIN_MARGIN: '0.18',
++  }, warn)) === JSON.stringify(s), JSON.stringify(warnings));
++}
++for (const off of ['0', 'false', 'off']) {
++  check(`VEXA_SPEAKER_EMBED=${off} disables`, speakerEmbedFromEnv(inv, { VEXA_SPEAKER_EMBED: off }, warn) === null);
++}
++check('no STT URL: off', speakerEmbedFromEnv({ transcribeEnabled: true }, {}, warn) === null);
++check('transcription disabled: off', speakerEmbedFromEnv({ ...inv, transcribeEnabled: false }, {}, warn) === null);
++check('a customer-owned STT endpoint is never sent embedding requests',
++  speakerEmbedFromEnv({ ...inv, transcriptionServiceOwner: 'customer' }, {}, warn) === null);
++check('VEXA_SPEAKER_EMBED_URL overrides the derived endpoint',
++  speakerEmbedFromEnv(inv, { VEXA_SPEAKER_EMBED_URL: 'http://emb:9000/x' }, warn)?.url === 'http://emb:9000/x');
++{
++  const s = speakerEmbedFromEnv(inv, {
++    VEXA_SPEAKER_RETAIN_SEC: '120', VEXA_SPEAKER_ENROLL_MIN_SEC: '2.5', VEXA_SPEAKER_ENROLL_WINDOWS: '4',
++    VEXA_SPEAKER_ENROLL_MIN_COHESION: '0.4', VEXA_SPEAKER_MIN_SIM: '0.5', VEXA_SPEAKER_MIN_MARGIN: '0.2',
++    VEXA_SPEAKER_ENROLL_INTERVAL_SEC: '5', VEXA_SPEAKER_ENROLL_EARLY_COHESION: '0.7', VEXA_SPEAKER_MIN_CONTEST_SEC: '1.0',
++    VEXA_SPEAKER_SHORT_MIN_MARGIN: '0.25',
++  }, warn);
++  check('every VEXA_SPEAKER_* threshold is read', s?.retainSec === 120 && s.enrollMinSec === 2.5 && s.enrollWindows === 4
++    && s.enrollMinCohesion === 0.4 && s.minSim === 0.5 && s.minMargin === 0.2 && s.enrollIntervalSec === 5
++    && s.enrollEarlyCohesion === 0.7 && s.minContestSec === 1 && s.shortMinMargin === 0.25, JSON.stringify(s));
++}
++{
++  warnings.length = 0;
++  const s = speakerEmbedFromEnv(inv, { VEXA_SPEAKER_MIN_SIM: 'abc', VEXA_SPEAKER_ENROLL_WINDOWS: '2.5', VEXA_SPEAKER_MIN_MARGIN: '7' }, warn);
++  check('invalid values are refused loudly and the default kept',
++    s?.minSim === 0.45 && s.enrollWindows === 3 && s.minMargin === 0.12 && warnings.length === 3, JSON.stringify({ s, warnings }));
++}
++
++// ── composition: createBotPipeline hands `speaker` to the Teams lane ──
++const sink: TranscriptSink = { publish: async () => {}, retract: async () => {} } as unknown as TranscriptSink;
++const teamsInv = (over: Partial<Invocation> = {}): Invocation => ({
++  platform: 'teams', meetingUrl: 'https://teams.microsoft.com/l/meetup-join/x', botName: 'Vexa',
++  redisUrl: 'redis://localhost:6379', transcribeEnabled: true, ...over,
++} as Invocation);
++const fakeTranscriber = (capture: (o: TeamsCsrcGmeetPipelineOptions) => void) => (options: TeamsCsrcGmeetPipelineOptions) => {
++  capture(options);
++  return {
++    feedMixedAudio() {}, recordTransportEvent() {}, recordHint() {}, recordCaption() {},
++    recordRosterName() {}, recordRosterCoverage() {}, async dispose() {},
++  };
++};
++{
++  let options: TeamsCsrcGmeetPipelineOptions | null = null;
++  const embedded: number[] = [];
++  const observations: Array<{ source: string; obs: Record<string, unknown> }> = [];
++  const logged: string[] = [];
++  const realLog = console.log;
++  console.log = (...args: unknown[]) => { logged.push(args.map(String).join(' ')); };
++  try {
++    createBotPipeline(teamsInv(), sink, {
++      transcribe: async () => ({ text: '', language: 'en', duration: 0, segments: [] }),
++      createTeamsTranscriber: fakeTranscriber((o) => { options = o; }),
++      speakerEmbed: speakerEmbedFromEnv(inv, {}, warn),
++      createSpeakerEmbed: (settings) => async (pcm) => { embedded.push(pcm.length); check('the embedder is built for the derived URL', settings.url.endsWith('/v1/speaker/embeddings')); return new Float32Array([1]); },
++      onObservation: (source, obs) => observations.push({ source, obs }),
++    });
++    const o = options as unknown as TeamsCsrcGmeetPipelineOptions;
++    check('the Teams lane receives the speaker option with the thresholds',
++      !!o.speaker && o.speaker.minSim === 0.45 && o.speaker.minMargin === 0.12 && o.speaker.retainSec === 90
++        && o.speaker.enrollWindows === 3 && o.speaker.enrollMinSec === 1.5 && o.speaker.enrollMinCohesion === 0.35
++        && o.speaker.enrollIntervalMs === 3000 && o.speaker.enrollEarlyCohesion === 0.6 && o.speaker.minContestSec === 0.8
++        && o.speaker.shortMinMargin === 0.18,
++      JSON.stringify(o.speaker));
++    await o.speaker!.embed(new Float32Array(16));
++    check('the lane\'s embed reaches the configured embedder', embedded.length === 1 && embedded[0] === 16);
++    const event: TeamsSpeakerDecisionEvent = {
++      contestKey: 'a~b', leftSegmentId: 'a', rightSegmentId: 'b', leftCsrc: 1, rightCsrc: 2, decision: 'winner',
++      reason: 'resolved', winnerCsrc: 1, loserCsrc: 2, loserSegmentId: 'b', sims: { 1: 0.9, 2: 0.2 }, margin: 0.7,
++      audioStartMs: 1000, audioEndMs: 2500, action: 'trimmed',
++    };
++    o.speaker!.onDecision!(event);
++    check('one [teams-speaker] log line per decision', logged.filter((l) => l.startsWith('[teams-speaker] ')).length === 1
++      && logged.some((l) => l.includes('"action":"trimmed"')), JSON.stringify(logged));
++    check('the decision is also recorded as an observation', observations.length === 1
++      && observations[0].source === 'teams-speaker' && observations[0].obs.action === 'trimmed', JSON.stringify(observations));
++  } finally {
++    console.log = realLog;
++  }
++}
++{
++  let options: TeamsCsrcGmeetPipelineOptions | null = null;
++  createBotPipeline(teamsInv(), sink, {
++    transcribe: async () => ({ text: '', language: 'en', duration: 0, segments: [] }),
++    createTeamsTranscriber: fakeTranscriber((o) => { options = o; }),
++    speakerEmbed: null,
++  });
++  check('speakerEmbed null → the lane runs exactly as before (no speaker option)',
++    !!options && (options as TeamsCsrcGmeetPipelineOptions).speaker === undefined);
++  options = null;
++  createBotPipeline(teamsInv(), sink, {
++    transcribe: async () => ({ text: '', language: 'en', duration: 0, segments: [] }),
++    createTeamsTranscriber: fakeTranscriber((o) => { options = o; }),
++  });
++  check('env-derived with no STT URL in the invocation → no speaker option',
++    !!options && (options as TeamsCsrcGmeetPipelineOptions).speaker === undefined);
++  options = null;
++  const realLog = console.log;
++  console.log = () => {};
++  try {
++    createBotPipeline(teamsInv({ transcriptionServiceUrl: 'http://stt:8083', transcriptionServiceToken: 't' }), sink, {
++      transcribe: async () => ({ text: '', language: 'en', duration: 0, segments: [] }),
++      createTeamsTranscriber: fakeTranscriber((o) => { options = o; }),
++    });
++  } finally {
++    console.log = realLog;
++  }
++  check('env-derived with an STT URL and zero VEXA_SPEAKER_* env → resolver on with defaults',
++    process.env.VEXA_SPEAKER_EMBED === '0'
++      || (!!(options as TeamsCsrcGmeetPipelineOptions | null)?.speaker
++        && (options as unknown as TeamsCsrcGmeetPipelineOptions).speaker!.minSim === 0.45));
++}
++
++if (failed) { console.error(`\n❌ speaker-embed-wiring: ${failed} check(s) FAILED.`); process.exit(1); }
++console.log('\n✅ speaker-embed-wiring: zero-env defaults, derived URL, env overrides, kill switch, Teams lane option.');

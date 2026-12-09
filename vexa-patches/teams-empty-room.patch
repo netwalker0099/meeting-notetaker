@@ -1,0 +1,117 @@
+teams-empty-room: let a Teams bot reach left_alone when the roster shows only the bot.
+(Local patch, carried in the derived bot image; proposed upstream to Vexa.)
+
+Base: core/meetings/services/bot/src/capture-bridge.ts from vexaai/vexa-bot:v0.13.4-rc.2
+(identical, modulo line endings, to vexa commit 6b26f7b). Apply with `patch -p1` from the repo root.
+
+Defect (observed 2026-11-30): after everyone left a Teams call the bot logged "[TeamsSpeakers]
+Scanned 1 participants" and, every minute, "aloneness: capture-fault suspected (streams=1, no
+frames for window) - holding left_alone", until stopped by hand; left alone it would run to the
+4 h BOT_MAX_ACTIVE_MS cap.
+
+Cause: the mixed lane's reportStreamPresence counts a stream as live when its audio track is
+readyState 'live' and not muted. Teams delivers ONE server-side `mainAudio` mix track, and it stays
+live and unmuted in an empty room. Presence never drops to 0, so streamsPresentAt never goes stale,
+and the deaf-capture guard (aloneness.ts, #1192) takes row 4 of its table ("streams live now >=1,
+frames none for a window -> deaf bot -> HOLD") instead of row 2 ("streams live now 0 -> empty
+room -> left_alone").
+
+Change (Teams only, page side):
+  1. The createTeamsSpeakers log callback records every completed roster scan, which the module
+     logs as "Scanned <found> participants ..." every 5 s, as
+     window.__vexaTeamsRoster = { found, at }. `found` counts participant surfaces including the
+     bot's own tile (meeting 10: 4 with one guest, 6 with two, 1 when empty).
+  2. reportStreamPresence (mixed lane, every 2 s) reports 0 when the platform is Teams, the roster
+     scan is fresh (<= 15 s, three scan periods) and found <= 1; otherwise exactly today's count.
+     It logs once per transition:
+       "[mixed] stream presence: roster shows only the bot (found=1) - reporting 0 live streams ..."
+
+Table rows:
+  - Empty Teams room: moves from row 4 (HOLD + capture-fault) to row 2 (streams gone ->
+    left_alone). Determinism: presence goes to 0 within <= 5 s (scan) + 2 s (report) of the last
+    person leaving; the Node side's DEFAULT_STREAM_PRESENCE_STALENESS_MS (30 s) is the debounce, so
+    the guard abstains ~37 s later at most, well inside any left-alone window >= 1 min. The silence
+    window (measured from the last remote audio) then decides: completed(left_alone) at about
+    last_audio + max_time_left_alone.
+  - Room with people in it (found >= 2): unchanged, including the #1192 hold when frames stop.
+    A single empty scan (tile re-render) reports 0 for one scan only; 30 s staleness absorbs it.
+  - Roster never scanned, scan stale (dead scanner), or log format changed (regex no longer
+    matches): unchanged (today's count, so today's behaviour).
+  - Jitsi / Zoom / Google Meet: unchanged (gated on isTeams; per-track and gmeet lanes untouched).
+
+Known limit: `found` is a count of DOM surfaces. If Teams markup changed so that the scanner found
+<= 1 surface in an occupied room, that room would fall back to the pre-#1192 behaviour (leave after
+the silence window with no frames) - never a leave while audio is arriving.
+
+--- a/core/meetings/services/bot/src/capture-bridge.ts
++++ b/core/meetings/services/bot/src/capture-bridge.ts
+@@ -1054,6 +1054,29 @@
+       // not `muted` (a remote track mutes when packets stop arriving). Node-side the count is
+       // sticky over a staleness window, so the DTX gap between talk spurts cannot read as an
+       // empty room.
++      // Local patch teams-empty-room (proposed upstream; see vexa-patches/README.md). On Teams the mix
++      // is ONE server-side `mainAudio` track, and Teams keeps it `live` and unmuted after the last
++      // participant has gone, so the walk below reports 1 forever in an empty room: `streamsPresentAt`
++      // never goes stale, aloneness row 2 ("streams gone") is unreachable, and the deaf-capture guard
++      // takes row 4 (HOLD) until the 4 h cap. The track cannot say whether anyone is behind it; the
++      // Teams roster scan can. When a FRESH roster scan (the speakers module rescans every 5 s and
++      // records `__vexaTeamsRoster` below) found at most one participant surface — the bot's own —
++      // the mix is reported as 0 live streams. Every other case reports exactly today's count: a
++      // room with people in it, a roster that has not been scanned yet, a stale scan (dead scanner),
++      // and every non-Teams mixed platform. The Node side's 30 s presence staleness is the debounce:
++      // a single empty scan cannot leave; ~30 s of consecutive empty scans make row 2 apply.
++      // notetaker:teams-roster-presence:begin
++      const TEAMS_ROSTER_FRESH_MS = 15_000;   // three scan periods: one missed scan is not "unknown"
++      const teamsRosterPresence = (live: number, roster: any, nowMs: number): number => {
++        if (!(live > 0) || !roster) return live;
++        const found = roster.found;
++        const at = roster.at;
++        if (typeof found !== 'number' || !Number.isFinite(found)) return live;   // no usable count
++        if (typeof at !== 'number' || !Number.isFinite(at)) return live;         // no scan time
++        if (nowMs - at > TEAMS_ROSTER_FRESH_MS) return live;                      // stale: today's behaviour
++        return found <= 1 ? 0 : live;                                            // only the bot is left
++      };
++      // notetaker:teams-roster-presence:end
+       const reportStreamPresence = (): void => {
+         let live = 0;
+         for (const s of (w.__vexaMixStreamRefs || []) as Array<any>) {
+@@ -1064,7 +1087,19 @@
+             }
+           } catch { /* a stream may have been torn down mid-walk */ }
+         }
+-        try { w.__vexaStreamPresence?.(live); } catch { /* presence must never break capture */ }
++        let reported = live;
++        if (isTeams) {
++          try { reported = teamsRosterPresence(live, w.__vexaTeamsRoster, Date.now()); } catch { reported = live; }
++          const rosterEmpty = reported === 0 && live > 0;
++          if (rosterEmpty !== !!w.__vexaTeamsRosterEmpty) {
++            w.__vexaTeamsRosterEmpty = rosterEmpty;
++            w.logBot?.(rosterEmpty
++              ? '[mixed] stream presence: roster shows only the bot (found=' + w.__vexaTeamsRoster?.found
++                + ') — reporting 0 live streams (mix tracks live=' + live + ')'
++              : '[mixed] stream presence: roster shows participants or is not fresh — reporting ' + live + ' live stream(s)');
++          }
++        }
++        try { w.__vexaStreamPresence?.(reported); } catch { /* presence must never break capture */ }
+       };
+       const setupMix = (): void => {
+         reportStreamPresence();
+@@ -1242,7 +1277,17 @@
+         if (w.VexaBrowserUtils?.createTeamsSpeakers && !w.__vexaTeamsSpeakers) {
+           w.__vexaTeamsSpeakers = w.VexaBrowserUtils.createTeamsSpeakers({
+             selfName: botName,
+-            log: (m: string) => w.logBot?.('[TeamsSpeakers] ' + m),
++            log: (m: string) => {
++              // Local patch teams-empty-room: every completed roster scan states how many participant
++              // surfaces it found (the bot's own tile included); keep the latest with its time for
++              // the mixed lane's presence report. A format change simply stops matching, which
++              // leaves the roster unknown and presence at today's behaviour.
++              try {
++                const scanned = /Scanned (\d+) participants/.exec(m);
++                if (scanned) w.__vexaTeamsRoster = { found: Number(scanned[1]), at: Date.now() };
++              } catch { /* presence bookkeeping must never break the scanner */ }
++              w.logBot?.('[TeamsSpeakers] ' + m);
++            },
+             onSpeaking: (name: string, _id: string, isEnd: boolean, tMs: number) =>
+               w.__vexaSpeakerHint?.(name, tMs, isEnd),
+             // Typed producer DIAGNOSTICS — signal-absent / indicator-fired /

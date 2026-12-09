@@ -1,0 +1,35 @@
+--- a/core/meetings/services/bot/src/pipeline.ts
++++ b/core/meetings/services/bot/src/pipeline.ts
+@@ -342,6 +342,9 @@
+ 
+   const transcriber = createTranscriber({
+     transcribe: (pcm, prompt) => transcribe(pcm, prompt),
++    // Window cadence from the bot environment (BOT_SPEAKER_* as on the per-channel lane); unset keeps
++    // the shared GMeet defaults (2 s submit, 2 s minimum, 30 s cap).
++    buffer: teamsBufferFromEnv(),
+     // Give up a window inside the stop budget, so it is reported missing on the terminal event.
+     finalPassMs: Math.max(0, stopBudgetMs - 5_000),
+     selfName,
+@@ -703,3 +706,22 @@
+     },
+   };
+ }
++
++/** Teams window tuning from the environment: BOT_SPEAKER_SUBMIT_INTERVAL_SEC, BOT_SPEAKER_MIN_AUDIO_SEC,
++ *  BOT_SPEAKER_MAX_BUFFER_SEC, BOT_SPEAKER_CONFIRM_THRESHOLD. Invalid or empty values are ignored. */
++export function teamsBufferFromEnv(env: NodeJS.ProcessEnv = process.env): {
++  submitInterval?: number; minAudioDuration?: number; maxBufferDuration?: number; confirmThreshold?: number;
++} {
++  const num = (k: string) => { const v = Number((env[k] ?? '').trim()); return Number.isFinite(v) && v > 0 ? v : undefined; };
++  const out = {
++    submitInterval: num('BOT_SPEAKER_SUBMIT_INTERVAL_SEC'),
++    minAudioDuration: num('BOT_SPEAKER_MIN_AUDIO_SEC'),
++    maxBufferDuration: num('BOT_SPEAKER_MAX_BUFFER_SEC'),
++    confirmThreshold: num('BOT_SPEAKER_CONFIRM_THRESHOLD'),
++  };
++  const t = out.confirmThreshold;
++  if (t !== undefined && !Number.isInteger(t)) out.confirmThreshold = undefined;
++  const set = Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined));
++  if (Object.keys(set).length) console.log(`[bot] teams window tuning from env: ${JSON.stringify(set)}`);
++  return set;
++}

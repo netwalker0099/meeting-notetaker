@@ -1,0 +1,94 @@
+diff --git a/core/meetings/services/bot/src/capture-bridge.ts b/core/meetings/services/bot/src/capture-bridge.ts
+index 5aece07..71eb977 100644
+--- a/core/meetings/services/bot/src/capture-bridge.ts
++++ b/core/meetings/services/bot/src/capture-bridge.ts
+@@ -48,6 +48,7 @@ import type { RemoteAudioActivityTap } from './aloneness.js';
+ import { createTtsPlayback } from './tts-playback.js';
+ import { writeBackSession } from './session-writeback.js';
+ import { restoreSession } from './session-restore.js';
++import { TEAMS_CODEC_GUARD_SCRIPT } from './teams-codec-guard.js';
+ import { guardMeetingNavigation, meetingNavigationPolicy, pinMeetingHostArgs, type NavigationGuard } from './meeting-navigation.js';
+ 
+ /** Float32 PCM → base64 of its little-endian bytes — the EXACT codec wire payload, so a stored
+@@ -684,6 +685,12 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
+   // MUST run before the page builds its RTCPeerConnections; addInitScript
+   // runs at document-start, after the bundle above has defined window.VexaBrowserUtils. (L4 — Zoom/Teams.)
+   if (isMixedLanePlatform(inv.platform)) {
++    // Keep Teams on Opus: its calling config can switch the call to SATIN/MUCH, decoded in Teams' own
++    // WASM worklet, and then the native track the hook below mirrors is silent for the whole call
++    // (Vexa-ai/vexa#2084). Installed before the hook; VEXA_TEAMS_CODEC_GUARD=0 disables it.
++    if (inv.platform === 'teams' && process.env.VEXA_TEAMS_CODEC_GUARD !== '0') {
++      await context.addInitScript(TEAMS_CODEC_GUARD_SCRIPT).catch(() => { /* non-fatal */ });
++    }
+     await context.addInitScript(
+       `try { window.VexaBrowserUtils && window.VexaBrowserUtils.installRemoteAudioHook && window.VexaBrowserUtils.installRemoteAudioHook({}); } catch (e) {}`,
+     ).catch(() => { /* non-fatal */ });
+diff --git a/core/meetings/services/bot/src/teams-codec-guard.ts b/core/meetings/services/bot/src/teams-codec-guard.ts
+new file mode 100644
+index 0000000..c0dbc99
+--- /dev/null
++++ b/core/meetings/services/bot/src/teams-codec-guard.ts
+@@ -0,0 +1,63 @@
++/**
++ * Teams codec guard (Dec 2026). Since about 2026-12-03 some Teams joins enable Microsoft's
++ * proprietary audio codec (SATIN / MUCH) through the calling config the web client fetches
++ * (`GET …/config/v1/Skype/…` → `…mediaAgent.useInsertableStreams.audioWasmCodec = {enable: true,
++ * codec: "SatinFB"}`, variants such as `useInsertableStreamsMultiparty`). The receiver then
++ * negotiates `audio/L16`, Teams decodes in its own WASM worklet and plays through a separate stream,
++ * and the native remote track that installRemoteAudioHook mirrors stays silent for the whole call:
++ * 0 frames, 0 CSRC, the bot leaves on the silence window. Vexa-ai/vexa#2084, fixed first in
++ * attendee-labs/attendee#1208 (a Teams call on 2026-12-07 showed exactly this).
++ *
++ * The script runs at document start in every frame (context.addInitScript), before Teams keeps a
++ * reference to window.fetch. For 200 responses whose path is `/config/v<n>/…` it parses the JSON,
++ * sets every `audioWasmCodec.enable` that is on to false and hands Teams a new Response with the same
++ * status, headers and url. Anything else, and any error, passes the original response through.
++ * Logs go through window.logBot (→ bot stdout as `[page] …`), else console.log; the lines contain
++ * "capture" so the console forwarder in capture-bridge.ts keeps them.
++ */
++export const TEAMS_CODEC_GUARD_SCRIPT = `(() => {
++  if (window.__notetakerTeamsCodecGuard || typeof window.fetch !== 'function') return;
++  window.__notetakerTeamsCodecGuard = true;
++  var log = function (m) { try { (window.logBot || console.log)('[codec-guard] capture: ' + m); } catch (e) {} };
++  var seen = 0;
++  var isConfig = function (input) {
++    try {
++      var raw = (typeof Request !== 'undefined' && input instanceof Request) ? input.url : String(input);
++      return /^\\/config\\/v\\d+\\//i.test(new URL(raw, location.href).pathname);
++    } catch (e) { return false; }
++  };
++  // hits: enabled audioWasmCodec entries turned off. found: every codec-shaped key seen (audioWasmCodec
++  // on or off, and any key naming satin/much/wasm), so a config that enables the codec under a name
++  // this guard does not rewrite still shows up in the bot log.
++  var disable = function (v, path, depth, hits, found) {
++    if (!v || typeof v !== 'object' || depth > 40) return;
++    for (var k in v) {
++      if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
++      var c = v[k];
++      var here = path ? path + '.' + k : k;
++      if (/satin|much|wasm/i.test(k) && found.length < 20) found.push(here + (c && typeof c === 'object' ? '{' + Object.keys(c).slice(0, 6).join(',') + '}' : '=' + String(c).slice(0, 20)));
++      if (!c || typeof c !== 'object') continue;
++      if (k === 'audioWasmCodec' && c.enable && c.enable !== 'false') { c.enable = false; hits.push(here + (c.codec ? ':' + c.codec : '')); }
++      else disable(c, here, depth + 1, hits, found);
++    }
++  };
++  var rewrite = function (res) {
++    if (!res || res.status !== 200) return Promise.resolve(res);
++    seen++;
++    return res.clone().json().then(function (cfg) {
++      var hits = [], found = [];
++      disable(cfg, '', 0, hits, found);
++      if (!hits.length) { log('config ' + seen + ' had no enabled audioWasmCodec (Opus stays); codec keys: ' + (found.length ? found.join(' ') : 'none')); return res; }
++      var out = new Response(JSON.stringify(cfg), { status: res.status, statusText: res.statusText, headers: res.headers });
++      try { Object.defineProperty(out, 'url', { value: res.url }); } catch (e) {}
++      log('config ' + seen + ': disabled ' + hits.length + ' audioWasmCodec (' + hits.join(', ') + '); codec keys: ' + found.join(' '));
++      return out;
++    }).catch(function (e) { log('rewrite skipped (' + (e && e.message) + '); Teams gets the original config'); return res; });
++  };
++  var orig = window.fetch;
++  window.fetch = function fetch(input) {
++    var p = orig.apply(this, arguments);
++    return (isConfig(input) && p && typeof p.then === 'function') ? p.then(rewrite) : p;
++  };
++  if (window === window.top) setTimeout(function () { if (!seen) log('no /config/v1 response intercepted in 60 s (Teams may have moved it)'); }, 60000);
++})();`;
