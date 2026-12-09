@@ -1,0 +1,9 @@
+# Never commit audio, results with real meeting content, or a filled-in .env
+*.wav
+*.flac
+*.mp3
+*.ogg
+shim/.env
+.venv/
+__pycache__/
+.pytest_cache/

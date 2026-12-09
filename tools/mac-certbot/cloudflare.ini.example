@@ -1,0 +1,5 @@
+# Copy to ~/notetaker/etc/cloudflare.ini and protect it:  chmod 600 ~/notetaker/etc/cloudflare.ini
+# Cloudflare dashboard -> My Profile -> API Tokens -> Create Token -> "Edit zone DNS" template.
+# Permissions: Zone / DNS / Edit. Zone Resources: Include / Specific zone / your zone.
+# Never commit the real file. The scripts refuse to run when it is missing or group/world readable.
+dns_cloudflare_api_token = <token with Zone:DNS:Edit on your zone>

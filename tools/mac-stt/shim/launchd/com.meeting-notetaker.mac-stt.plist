@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  mac-stt shim as a per-user LaunchAgent (MLX needs the GPU; run it in the logged-in user's session,
+  with automatic login enabled on a dedicated Mac). Replace /Users/REPLACE_ME with your home.
+  Install:
+    cp tools/mac-stt/shim/launchd/com.meeting-notetaker.mac-stt.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.meeting-notetaker.mac-stt.plist
+  Restart:  launchctl kickstart -k gui/$(id -u)/com.meeting-notetaker.mac-stt
+  Remove:   launchctl bootout gui/$(id -u)/com.meeting-notetaker.mac-stt
+  The token lives in tools/mac-stt/shim/.env (chmod 600), not in this file.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.meeting-notetaker.mac-stt</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>/Users/REPLACE_ME/meeting-notetaker/tools/mac-stt/shim/run.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MAC_STT_PYTHON</key>
+    <string>/Users/REPLACE_ME/notetaker/venv/mac-stt/bin/python</string>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/Users/REPLACE_ME/meeting-notetaker/tools/mac-stt/shim</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>/Users/REPLACE_ME/Library/Logs/mac-stt.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/REPLACE_ME/Library/Logs/mac-stt.log</string>
+</dict>
+</plist>

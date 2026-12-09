@@ -1,0 +1,10 @@
+# Windows/Linux test environment for tools/mac-stt (no engine; the fake engine only).
+# python -m venv .venv && .venv/bin/python -m pip install -r tools/mac-stt/requirements-dev.txt
+# Versions installed and tested on Windows 11 / Python 3.14.4, 2026-11-30.
+fastapi==0.165.0
+uvicorn==0.55.0
+python-multipart==0.0.34
+soundfile==0.14.0
+numpy==2.5.5
+pytest==9.2.0
+httpx==0.29.0

@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  TEMPLATE. install-daemons.sh fills @NOTETAKER_HOME@, @NOTETAKER_USER@, @NOTETAKER_GROUP@ and @NOTETAKER_USER_HOME@ (launchd
+  plists cannot read the environment) and installs the result in /Library/LaunchDaemons.
+  com.meeting-notetaker.mac-stt: runs @NOTETAKER_HOME@/bin/mac-stt-daemon.sh as @NOTETAKER_USER@ at boot, no login needed.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.meeting-notetaker.mac-stt</string>
+  <key>UserName</key>
+  <string>@NOTETAKER_USER@</string>
+  <key>GroupName</key>
+  <string>@NOTETAKER_GROUP@</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>@NOTETAKER_HOME@/bin/mac-stt-daemon.sh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>@NOTETAKER_HOME@</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>@NOTETAKER_USER_HOME@</string>
+    <key>NOTETAKER_HOME</key>
+    <string>@NOTETAKER_HOME@</string>
+    <key>PATH</key>
+    <string>@NOTETAKER_HOME@/tools/bin:@NOTETAKER_HOME@/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>@NOTETAKER_HOME@/var/logs/com.meeting-notetaker.mac-stt.launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>@NOTETAKER_HOME@/var/logs/com.meeting-notetaker.mac-stt.launchd.log</string>
+</dict>
+</plist>

@@ -1,0 +1,257 @@
+#!/bin/bash
+# notetaker: the Meeting Notetaker admin command on the Mac (/usr/local/bin/notetaker -> ~/notetaker/bin/notetaker).
+#
+#   notetaker status                  daemons, the VM, containers, :8790 and :8083 health, disk use
+#   notetaker logs <svc> [-f] [-n N]  svc: server | stt | vexa | colima | certbot   (last N lines, default 80)
+#   notetaker restart <svc>           svc: server | stt | vexa | colima
+#                                     (launchctl kickstart -k as root; without sudo, server and stt are
+#                                     stopped with pkill and launchd's KeepAlive starts them again)
+#   notetaker deploy --commit <sha> [file.tar|-]
+#                                     unpack a tar (git archive, optionally with web/client/dist appended)
+#                                     from stdin or a file into $NOTETAKER_APP, swap web/client/dist
+#                                     atomically, write .archive-commit, refresh bin/ and launchd/ from
+#                                     tools/mac, restart the server. From another machine (repo root,
+#                                     after `npm run build` in web/client):
+#                                       git archive --format=tar HEAD > /tmp/notetaker.tar && tar -rf /tmp/notetaker.tar web/client/dist
+#                                       ssh you@your-mac notetaker deploy --commit $(git rev-parse --short HEAD) < /tmp/notetaker.tar
+#   notetaker env                     lines to eval for a shell:  eval "$(notetaker env)"
+#   notetaker paths                   where everything is (NOTETAKER_HOME, each directory)
+#   notetaker help
+#
+# Paths come from notetaker-paths.sh (NOTETAKER_HOME, default ~/notetaker). Never prints secrets: no
+# .env, token or key file is read here.
+set -uo pipefail
+
+# Find our own bin directory through the /usr/local/bin symlink (macOS bash 3.2; no readlink -f needed).
+src="$0"
+while [ -L "$src" ]; do
+  t="$(readlink "$src")"
+  case "$t" in /*) src="$t" ;; *) src="$(dirname "$src")/$t" ;; esac
+done
+BIN="$(cd "$(dirname "$src")" && pwd)"
+# Installed copy ($NOTETAKER_HOME/bin/notetaker): its parent is NOTETAKER_HOME unless the caller set one.
+if [ -z "${NOTETAKER_HOME:-}" ] && [ -f "$BIN/../etc/notetaker.conf" ]; then NOTETAKER_HOME="$(cd "$BIN/.." && pwd)"; export NOTETAKER_HOME; fi
+: "${HOME:=/Users/$(id -un)}"
+# shellcheck source=notetaker-paths.sh
+. "$BIN/notetaker-paths.sh"
+
+die() { echo "notetaker: $*" >&2; exit 1; }
+hdr() { printf '\n== %s\n' "$*"; }
+is_root() { [ "$(id -u)" -eq 0 ]; }
+
+label_of() {
+  case "${1:-}" in
+    server|notetaker|web) echo com.meeting-notetaker.server ;;
+    stt|mac-stt|shim) echo com.meeting-notetaker.mac-stt ;;
+    vexa) echo com.meeting-notetaker.vexa ;;
+    colima|vm) echo com.meeting-notetaker.colima ;;
+    certbot|certbot-renew) echo com.meeting-notetaker.certbot-renew ;;
+    *) return 1 ;;
+  esac
+}
+LABELS="com.meeting-notetaker.colima com.meeting-notetaker.mac-stt com.meeting-notetaker.vexa com.meeting-notetaker.server com.meeting-notetaker.certbot-renew"
+NOTETAKER_PAT="tsx/dist/cli.mjs src/index.ts"
+STT_PAT="uvicorn app:app --app-dir"
+
+# One line per daemon: launchd's view when readable, else "needs sudo".
+daemon_line() {
+  local l="$1" out rc
+  if ! command -v launchctl >/dev/null 2>&1; then printf '  %-27s %s\n' "$l" "launchctl not available here"; return; fi
+  out="$(launchctl print "system/$l" 2>&1)"; rc=$?
+  if [ $rc -eq 0 ]; then
+    printf '  %-27s %s\n' "$l" "$(printf '%s\n' "$out" | awk -F' = ' '
+      /^\tstate = /{s=$2} /^\tpid = /{p=$2} /^\tlast exit code = /{e=$2} /^\truns = /{r=$2}
+      END{printf "state=%s", s; if (p!="") printf " pid=%s", p; if (e!="") printf " last-exit=%s", e; if (r!="") printf " runs=%s", r}')"
+  elif printf '%s' "$out" | grep -qi 'could not find service'; then
+    printf '  %-27s %s\n' "$l" "not loaded"
+  else
+    printf '  %-27s %s\n' "$l" "needs sudo (sudo notetaker status)"
+  fi
+}
+
+http_line() {  # name url...
+  local name="$1"; shift
+  local u code body
+  for u in "$@"; do
+    body="$(curl -sk -m 5 -w '\n%{http_code}' "$u" 2>/dev/null)" || true
+    code="$(printf '%s' "$body" | tail -n 1)"
+    if [ -n "$code" ] && [ "$code" != 000 ]; then
+      body="$(printf '%s' "$body" | sed '$d' | tr -d '\n' | cut -c1-140)"
+      printf '  %-10s %s  HTTP %s  %s\n' "$name" "$u" "$code" "$body"
+      return
+    fi
+  done
+  printf '  %-10s %s  no answer\n' "$name" "$*"
+}
+
+cmd_status() {
+  echo "NOTETAKER_HOME=$NOTETAKER_HOME, daemons run as $NOTETAKER_USER"
+  hdr "LaunchDaemons"
+  for l in $LABELS; do daemon_line "$l"; done
+  local p
+  p="$(pgrep -f "$NOTETAKER_PAT" 2>/dev/null | tr '\n' ' ')"; printf '  %-27s %s\n' "server process" "${p:-none}"
+  p="$(pgrep -f "$STT_PAT" 2>/dev/null | tr '\n' ' ')";       printf '  %-27s %s\n' "stt shim process" "${p:-none}"
+  hdr "Colima VM (COLIMA_HOME=$COLIMA_HOME)"
+  if command -v colima >/dev/null 2>&1; then
+    if is_root; then echo "  (as root: colima status is per user; run notetaker status without sudo for the VM)"
+    else colima status notetaker 2>&1 | sed 's/^/  /'; fi
+  else echo "  colima not on PATH ($NOTETAKER_TOOLS_BIN)"; fi
+  hdr "Containers (DOCKER_HOST=$DOCKER_HOST)"
+  if command -v docker >/dev/null 2>&1 && ! is_root; then
+    docker ps --format 'table {{.Names}}\t{{.Status}}' 2>&1 | sed 's/^/  /'
+  else echo "  docker not on PATH, or running as root (the socket belongs to $NOTETAKER_USER)"; fi
+  hdr "Health"
+  http_line server https://127.0.0.1:8790/api/health http://127.0.0.1:8790/api/health
+  http_line stt http://127.0.0.1:8083/health
+  hdr "Disk ($NOTETAKER_VAR)"
+  if [ -d "$NOTETAKER_VAR" ]; then
+    du -sh "$NOTETAKER_VAR"/* 2>/dev/null | sed 's/^/  /'
+    df -h "$NOTETAKER_HOME" 2>/dev/null | tail -n 1 | awk '{print "  volume: " $4 " free of " $2}'
+  else echo "  $NOTETAKER_VAR does not exist"; fi
+}
+
+cmd_logs() {
+  local svc="${1:-}"; [ -n "$svc" ] || die "usage: notetaker logs <server|stt|vexa|colima|certbot> [-f] [-n N]"
+  shift
+  local follow=0 n=80
+  while [ $# -gt 0 ]; do
+    case "$1" in -f|--follow) follow=1 ;; -n) shift; n="${1:-80}" ;; *) die "unknown option $1" ;; esac
+    shift
+  done
+  local l; l="$(label_of "$svc")" || die "unknown service $svc"
+  local files=""
+  case "$l" in
+    com.meeting-notetaker.server)
+      local latest; latest="$(ls -1t "$NOTETAKER_LOGS"/server-*.log 2>/dev/null | head -n 1)"
+      files="$latest $NOTETAKER_LOGS/$l.launchd.log" ;;
+    com.meeting-notetaker.mac-stt) files="$NOTETAKER_LOGS/mac-stt.log $NOTETAKER_LOGS/$l.launchd.log" ;;
+    com.meeting-notetaker.vexa) files="$NOTETAKER_LOGS/vexa-compose.log $NOTETAKER_LOGS/$l.launchd.log" ;;
+    com.meeting-notetaker.colima) files="$NOTETAKER_LOGS/start.log $NOTETAKER_LOGS/$l.launchd.log $LIMA_HOME/colima-notetaker/ha.stderr.log" ;;
+    com.meeting-notetaker.certbot-renew) files="$NOTETAKER_LOGS/$l.launchd.log $NOTETAKER_CERTBOT/logs/letsencrypt.log" ;;
+  esac
+  local existing="" f
+  for f in $files; do [ -f "$f" ] && existing="$existing $f"; done
+  [ -n "$existing" ] || die "no log files yet for $svc (looked for:$files)"
+  # shellcheck disable=SC2086
+  if [ $follow -eq 1 ]; then exec tail -n "$n" -F $existing; else tail -n "$n" $existing; fi
+}
+
+cmd_restart() {
+  local svc="${1:-}"; [ -n "$svc" ] || die "usage: notetaker restart <server|stt|vexa|colima>"
+  local l; l="$(label_of "$svc")" || die "unknown service $svc"
+  if is_root; then
+    launchctl kickstart -k "system/$l" && echo "kickstarted $l"
+    return
+  fi
+  case "$l" in
+    com.meeting-notetaker.server)
+      if pkill -u "$(id -un)" -f "$NOTETAKER_PAT"; then echo "stopped the server; launchd (KeepAlive) starts it again within about 10 s"
+      else die "no server process of $(id -un) found; is com.meeting-notetaker.server loaded? (sudo notetaker restart server)"; fi ;;
+    com.meeting-notetaker.mac-stt)
+      if pkill -u "$(id -un)" -f "$STT_PAT"; then echo "stopped the stt shim; launchd (KeepAlive) starts it again within about 10 s"
+      else die "no shim process of $(id -un) found; is com.meeting-notetaker.mac-stt loaded? (sudo notetaker restart stt)"; fi ;;
+    *) die "restarting $svc needs launchd: sudo notetaker restart $svc" ;;
+  esac
+}
+
+cmd_deploy() {
+  local commit="" input="-"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --commit) shift; commit="${1:-}" ;;
+      --commit=*) commit="${1#--commit=}" ;;
+      -) input="-" ;;
+      -*) die "unknown option $1" ;;
+      *) input="$1" ;;
+    esac
+    shift
+  done
+  [ -n "$commit" ] || die "usage: notetaker deploy --commit <sha> [file.tar|-]"
+  printf '%s' "$commit" | grep -Eq '^[0-9a-fA-F]{4,40}$' || die "--commit must be a hex commit id"
+  is_root && die "run deploy as $NOTETAKER_USER, not root (files must stay owned by the service account)"
+  [ -d "$NOTETAKER_APP" ] || die "$NOTETAKER_APP does not exist"
+  local stage; stage="$(mktemp -d "${TMPDIR:-/tmp}/notetaker-deploy.XXXXXX")" || die "mktemp failed"
+  trap 'rm -rf "$stage"' EXIT
+  if [ "$input" = "-" ]; then
+    [ -t 0 ] && die "expected a tar on stdin (or a file argument)"
+    tar -xf - -C "$stage" || die "could not unpack the tar from stdin"
+  else
+    [ -f "$input" ] || die "$input not found"
+    tar -xf "$input" -C "$stage" || die "could not unpack $input"
+  fi
+  [ -f "$stage/web/server/package.json" ] || die "the tar does not look like the repository (no web/server/package.json)"
+  # Never let a tar overwrite local state.
+  rm -rf "$stage/web/server/.env" "$stage/web/db/.env" "$stage/web/server/data" "$stage/.vexa-api-key" "$stage/.stt-token"
+  local newdist=""
+  if [ -d "$stage/web/client/dist" ]; then newdist="$NOTETAKER_APP/web/client/dist.new"; rm -rf "$newdist"; mv "$stage/web/client/dist" "$newdist"; fi
+  local lock_before lock_after
+  lock_before="$(cksum 2>/dev/null < "$NOTETAKER_APP/web/server/package-lock.json")" 2>/dev/null
+  # Copy over the app; untracked local files (.env, data/, node_modules) stay as they are.
+  (cd "$stage" && tar -cf - .) | (cd "$NOTETAKER_APP" && tar -xf -) || die "copying into $NOTETAKER_APP failed"
+  if [ -n "$newdist" ]; then
+    # The server serves dist with wildcard static routing: swap the folder in two renames.
+    rm -rf "$NOTETAKER_APP/web/client/dist.old"
+    [ -d "$NOTETAKER_APP/web/client/dist" ] && mv "$NOTETAKER_APP/web/client/dist" "$NOTETAKER_APP/web/client/dist.old"
+    mv "$newdist" "$NOTETAKER_APP/web/client/dist"
+    echo "web/client/dist replaced (previous one in dist.old)"
+  else
+    echo "no web/client/dist in the tar; the client build was left as it is"
+  fi
+  printf '%s\n' "$commit" > "$NOTETAKER_APP/.archive-commit"
+  lock_after="$(cksum 2>/dev/null < "$NOTETAKER_APP/web/server/package-lock.json")" 2>/dev/null
+  [ "$lock_before" = "$lock_after" ] || echo "NOTE: web/server/package-lock.json changed; run: (cd $NOTETAKER_APP/web/server && npm ci) before relying on new dependencies"
+  # Our scripts travel with the app: refresh bin/ and the launchd templates (atomic renames, so a
+  # running copy of this script keeps reading its old inode).
+  if [ -d "$NOTETAKER_APP/tools/mac" ]; then
+    local f changed_plists=""
+    for f in "$NOTETAKER_APP"/tools/mac/*.sh "$NOTETAKER_APP/tools/mac/notetaker"; do
+      [ -f "$f" ] || continue
+      # chmod: a git archive made on Windows may not carry the executable bit (notetaker is run through the symlink)
+      cp "$f" "$NOTETAKER_HOME/bin/.$(basename "$f").new" && chmod 755 "$NOTETAKER_HOME/bin/.$(basename "$f").new" \
+        && mv -f "$NOTETAKER_HOME/bin/.$(basename "$f").new" "$NOTETAKER_HOME/bin/$(basename "$f")"
+    done
+    for f in "$NOTETAKER_APP"/tools/mac/launchd/*; do
+      [ -f "$f" ] || continue
+      cmp -s "$f" "$NOTETAKER_HOME/launchd/$(basename "$f")" || changed_plists="$changed_plists $(basename "$f")"
+      cp "$f" "$NOTETAKER_HOME/launchd/.$(basename "$f").new" || continue
+      case "$f" in *.sh) chmod 755 "$NOTETAKER_HOME/launchd/.$(basename "$f").new" ;; *) chmod 644 "$NOTETAKER_HOME/launchd/.$(basename "$f").new" ;; esac
+      mv -f "$NOTETAKER_HOME/launchd/.$(basename "$f").new" "$NOTETAKER_HOME/launchd/$(basename "$f")"
+    done
+    [ -z "$changed_plists" ] || echo "NOTE: launchd templates changed ($changed_plists ); to apply: sudo $NOTETAKER_HOME/launchd/install-daemons.sh"
+  fi
+  echo "deployed $commit into $NOTETAKER_APP"
+  cmd_restart server
+}
+
+cmd_env() {
+  local v
+  for v in NOTETAKER_HOME NOTETAKER_USER NOTETAKER_GROUP NOTETAKER_APP NOTETAKER_ETC NOTETAKER_VAR NOTETAKER_LOGS NOTETAKER_TOOLS_BIN NOTETAKER_VEXA NOTETAKER_SRC \
+           NOTETAKER_CERTBOT NOTETAKER_VENV_STT NOTETAKER_VENV_CERTBOT COLIMA_HOME LIMA_HOME HF_HOME DOCKER_HOST DOCKER_CONFIG PATH; do
+    if [ -n "${!v:-}" ]; then printf "export %s='%s'\n" "$v" "${!v}"; fi
+  done
+  echo "unset DOCKER_CONTEXT"
+}
+
+cmd_paths() {
+  local v
+  for v in NOTETAKER_HOME NOTETAKER_USER NOTETAKER_GROUP NOTETAKER_APP NOTETAKER_ETC NOTETAKER_VAR NOTETAKER_LOGS NOTETAKER_TOOLS_BIN NOTETAKER_VEXA NOTETAKER_SRC \
+           NOTETAKER_CERTBOT NOTETAKER_VENV_STT NOTETAKER_VENV_CERTBOT COLIMA_HOME LIMA_HOME HF_HOME DOCKER_HOST DOCKER_CONFIG; do
+    printf '%-17s %s\n' "$v" "${!v:-}"
+  done
+  printf '%-17s %s\n' "stt settings" "$NOTETAKER_ETC/mac-stt.env"
+  printf '%-17s %s\n' "stt token" "$NOTETAKER_ETC/stt-token (600)"
+  printf '%-17s %s\n' "server .env" "$NOTETAKER_APP/web/server/.env"
+  printf '%-17s %s\n' "vexa compose" "$NOTETAKER_VEXA/deploy/compose"
+  printf '%-17s %s\n' "certbot status" "$NOTETAKER_CERTBOT/status.json"
+}
+
+case "${1:-help}" in
+  status) shift; cmd_status "$@" ;;
+  logs|log) shift; cmd_logs "$@" ;;
+  restart) shift; cmd_restart "$@" ;;
+  deploy) shift; cmd_deploy "$@" ;;
+  env) cmd_env ;;
+  paths) cmd_paths ;;
+  help|-h|--help) sed -n '2,23p' "$src" | sed 's/^# \{0,1\}//' ;;
+  *) echo "notetaker: unknown command ${1}" >&2; sed -n '4,20p' "$src" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

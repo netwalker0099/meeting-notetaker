@@ -1,0 +1,17 @@
+# Apple Silicon Mac (macOS 14+, Python 3.12 recommended).
+# python3.12 -m venv ~/notetaker/venv/mac-stt && ~/notetaker/venv/mac-stt/bin/python -m pip install -r tools/mac-stt/requirements-mac.txt
+#
+# Engine packages, confirmed 2026-11-30:
+#   parakeet-mlx 0.8.0  pypi.org/project/parakeet-mlx (released 2026-11-28; previous 0.7.0, 2026-11-04),
+#                       github.com/senstella/parakeet-mlx; needs mlx>=0.22.1, numpy>=2.2.5 (pip resolves).
+#   mlx-whisper 0.4.3   pypi.org/project/mlx-whisper (released 2025-08-29); pulls torch, numba, scipy,
+#                       tiktoken. Comment it out if you only want Parakeet.
+# numpy is left to the resolver on purpose: numba (via mlx-whisper) bounds it.
+parakeet-mlx==0.8.0
+mlx-whisper==0.4.3
+# shim + bench
+fastapi==0.165.0
+uvicorn==0.55.0
+python-multipart==0.0.34
+soundfile==0.14.0
+numpy
