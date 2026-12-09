@@ -1,0 +1,4 @@
+# Copy to .vexa-api-key (git-ignored). One line: a Vexa API key with the bot and tx scopes
+# (created with the Vexa admin API; see README "Quick start" step 5). The server reads it
+# when VEXA_API_KEY is empty in web/server/.env.
+REPLACE_WITH_YOUR_VEXA_API_KEY

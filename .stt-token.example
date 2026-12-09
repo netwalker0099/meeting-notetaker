@@ -1,0 +1,4 @@
+# Copy to .stt-token (git-ignored). One line: the bearer token the Mac STT shim expects
+# (API_TOKEN in its env) and that Vexa passes to its bots as TRANSCRIPTION_SERVICE_TOKEN.
+# Generate one with:  openssl rand -hex 32
+REPLACE_WITH_A_RANDOM_TOKEN

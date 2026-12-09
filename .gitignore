@@ -1,0 +1,34 @@
+# Secrets: only the *.example files are committed
+.stt-token
+.vexa-api-key
+web/server/.env
+web/db/.env
+tools/mac-stt/shim/.env
+tools/mac-certbot/cloudflare.ini
+tools/mac-certbot/certbot.env
+
+# Meeting data: transcripts, notes, resource records, logs
+web/server/data/
+web/server/logs/
+trial-*.json
+trial-*.html
+*.wav
+*.flac
+*.mp3
+*.ogg
+
+# Build output and dependencies
+node_modules/
+web/*/dist/
+web/*/dist.old/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# Editors and tools
+.DS_Store
+.impeccable/
+
+# demo mode (web/server/tools/demo.mjs) writes here
+web/server/data-demo/
