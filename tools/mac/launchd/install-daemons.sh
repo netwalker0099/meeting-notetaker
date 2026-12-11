@@ -6,13 +6,13 @@
 # The com.meeting-notetaker.*.plist files next to this script are templates: launchd cannot read the
 # environment, so @NOTETAKER_HOME@ (this script's parent directory), @NOTETAKER_USER@ / @NOTETAKER_GROUP@ (from
 # $NOTETAKER_HOME/etc/notetaker.conf, default: the owner of NOTETAKER_HOME / staff) and
-# @NOTETAKER_USER_HOME@ are filled in here, the result
+# @NOTETAKER_USER_HOME@, @NOTETAKER_WORKDIR@ and @NOTETAKER_LAUNCHD_LOGS@ are filled in here, the result
 # is linted and installed in /Library/LaunchDaemons as root:wheel 644.
 # Each daemon runs as NOTETAKER_USER at boot, with no login needed. Re-running is safe: a loaded daemon is
 # booted out first. Booting out com.meeting-notetaker.colima stops the VM (Vexa and notetaker-db with it);
 # the new copy starts it again. com.meeting-notetaker.certbot-renew is included once etc/cloudflare.ini exists.
 set -euo pipefail
-NOTETAKER_HOME="$(cd "$(dirname "$0")/.." && pwd)"
+NOTETAKER_HOME="$(cd "$(dirname "$0")/.." && pwd -P)"   # the real path, not a ~/notetaker symlink
 SRC="$NOTETAKER_HOME/launchd"
 DST=/Library/LaunchDaemons
 DRY=0; MODE=install
@@ -39,6 +39,14 @@ NOTETAKER_GROUP="$(conf NOTETAKER_GROUP staff)"
 NOTETAKER_USER_HOME="$(dscl . -read "/Users/$NOTETAKER_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
 NOTETAKER_USER_HOME="${NOTETAKER_USER_HOME:-/Users/$NOTETAKER_USER}"
 id "$NOTETAKER_USER" >/dev/null 2>&1 || { echo "user $NOTETAKER_USER (NOTETAKER_USER in $NOTETAKER_HOME/etc/notetaker.conf) does not exist" >&2; exit 1; }
+# On an external drive (/Volumes/...) macOS refuses to let launchd create the daemons' stdout/stderr files
+# there (xpcproxy: "deny file-write-create", the daemon exits 78 before it runs), so those logs and the
+# working directory go to the user's home. The daemons' own logs and all data stay under NOTETAKER_HOME;
+# the programs themselves need Full Disk Access to read the drive (./setup.sh permissions lists them).
+NOTETAKER_WORKDIR="$NOTETAKER_HOME"; NOTETAKER_LAUNCHD_LOGS="$NOTETAKER_HOME/var/logs"
+case "$NOTETAKER_HOME" in
+  /Volumes/*) NOTETAKER_WORKDIR="$NOTETAKER_USER_HOME"; NOTETAKER_LAUNCHD_LOGS="$NOTETAKER_USER_HOME/Library/Logs/meeting-notetaker" ;;
+esac
 
 # Colima first (the others wait for its Docker socket), then the shim, Vexa, the server.
 LABELS=(com.meeting-notetaker.colima com.meeting-notetaker.mac-stt com.meeting-notetaker.vexa com.meeting-notetaker.server)
@@ -62,7 +70,8 @@ trap 'rm -rf "$GEN"' EXIT
 for l in "${LABELS[@]}"; do
   [[ -f "$SRC/$l.plist" ]] || { echo "missing template $SRC/$l.plist" >&2; exit 1; }
   sed -e "s|@NOTETAKER_HOME@|$NOTETAKER_HOME|g" -e "s|@NOTETAKER_USER@|$NOTETAKER_USER|g" -e "s|@NOTETAKER_GROUP@|$NOTETAKER_GROUP|g" \
-      -e "s|@NOTETAKER_USER_HOME@|$NOTETAKER_USER_HOME|g" "$SRC/$l.plist" > "$GEN/$l.plist"
+      -e "s|@NOTETAKER_USER_HOME@|$NOTETAKER_USER_HOME|g" -e "s|@NOTETAKER_WORKDIR@|$NOTETAKER_WORKDIR|g" \
+      -e "s|@NOTETAKER_LAUNCHD_LOGS@|$NOTETAKER_LAUNCHD_LOGS|g" "$SRC/$l.plist" > "$GEN/$l.plist"
   if grep -q '@NOTETAKER_' "$GEN/$l.plist"; then echo "unfilled placeholder in $l.plist" >&2; exit 1; fi
   if command -v plutil >/dev/null 2>&1; then plutil -lint "$GEN/$l.plist"; fi
 done
@@ -75,6 +84,7 @@ if [[ $DRY -eq 1 ]]; then
   exit 0
 fi
 mkdir -p "$NOTETAKER_HOME/var/logs"
+install -d -o "$NOTETAKER_USER" -g "$NOTETAKER_GROUP" "$NOTETAKER_LAUNCHD_LOGS"
 for l in "${LABELS[@]}"; do
   if launchctl print "system/$l" >/dev/null 2>&1; then
     launchctl bootout "system/$l" || true
@@ -89,5 +99,8 @@ sleep 5
 for l in "${LABELS[@]}"; do
   printf '%-26s ' "$l"; launchctl print "system/$l" | awk '/^\tstate =/{s=$3} /^\tpid =/{p=$3} END{print "state=" s, "pid=" p}'
 done
-echo "Logs: $NOTETAKER_HOME/var/logs (start.log, server-YYYYMMDD.log, mac-stt.log, vexa-compose.log, *.launchd.log)"
+echo "Logs: $NOTETAKER_HOME/var/logs (start.log, server-YYYYMMDD.log, mac-stt.log, vexa-compose.log); *.launchd.log in $NOTETAKER_LAUNCHD_LOGS"
+case "$NOTETAKER_HOME" in
+  /Volumes/*) echo "External drive: the daemons only start once their programs have Full Disk Access (./setup.sh permissions)." ;;
+esac
 echo "Check: notetaker status   (the VM takes a minute; Vexa and the server wait for its Docker socket)"

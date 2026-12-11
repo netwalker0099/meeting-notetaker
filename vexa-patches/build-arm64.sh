@@ -31,17 +31,40 @@ if [ -z "${DOCKER:-}" ]; then
 fi
 set -eu
 BOT=core/meetings/services/bot
+# Real paths: the Colima VM mounts directories, not the symlinks pointing at them.
+PATCHES="$(cd "$PATCHES" && pwd -P)"
+[ -d "$SRC" ] && SRC="$(cd "$SRC" && pwd -P)"
+
+vm_check() {
+  # Builds run inside the VM (see DOCKER above), which sees only what Colima mounts: $HOME by default.
+  # setup.sh's vm step also mounts NOTETAKER_HOME when it lives elsewhere (an external drive).
+  case "$DOCKER" in
+    colima*)
+      for d in "$SRC/core" "$PATCHES"; do
+        colima ssh -p notetaker -- test -d "$d" 2>/dev/null || {
+          echo "build-arm64: the Colima VM cannot see $d." >&2
+          echo "  Add its directory under mounts: in \$COLIMA_HOME/notetaker/colima.yaml (writable: true), then" >&2
+          echo "  colima stop notetaker && colima start notetaker. README.md: Installing on an external drive." >&2
+          exit 1; }
+      done ;;
+  esac
+}
 
 source_tree() {
   [ -d "$SRC/.git" ] || git clone -q "$REPO" "$SRC"
   cd "$SRC"
   git fetch -q origin 2>/dev/null || true
-  git checkout -q -B "$BRANCH" "$COMMIT"
+  # A build workspace: whatever an earlier or interrupted run left behind is thrown away (ignored files,
+  # such as the compose project's .env, are kept).
+  git reset -q --hard 2>/dev/null || true
+  git clean -fdq
+  git checkout -q -f -B "$BRANCH" "$COMMIT"
   # In this order: each later patch assumes the earlier ones.
   for patch in teams-window-cadence teams-empty-room teams-speaker-centroids teams-codec-guard teams-namer-open-span; do
     git apply -v "$PATCHES/$patch.patch"
   done
-  git -c user.name="notetaker build" -c user.email="build@localhost" commit -q -am \
+  git add -A   # the patches add new files too; `commit -a` alone would leave them untracked
+  git -c user.name="notetaker build" -c user.email="build@localhost" commit -q -m \
     "notetaker $TAG: window cadence, empty room, speaker centroids, codec guard, namer open span (local build workspace)"
   git log --oneline -2
 }
@@ -127,10 +150,10 @@ smoke() {
 
 case "${1:-all}" in
   source) source_tree ;;
-  base) base ;;
-  bot) bot ;;
+  base) vm_check; base ;;
+  bot) vm_check; bot ;;
   verify) verify ;;
-  smoke) smoke ;;
-  all) source_tree; base; bot; verify; smoke ;;
+  smoke) vm_check; smoke ;;
+  all) source_tree; SRC="$(cd "$SRC" && pwd -P)"; vm_check; base; bot; verify; smoke ;;
   *) echo "usage: $0 source|base|bot|verify|smoke|all" >&2; exit 2 ;;
 esac

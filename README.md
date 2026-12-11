@@ -92,9 +92,12 @@ that silences the bot, speaker names on long turns); each is documented in
 ## Prerequisites
 
 - An Apple-silicon Mac (M1 or later; tested on an M3 Ultra) with macOS 14+, about 40 GB of free
-  disk (the VM, the Vexa images, the bot image and the speech models) and 16 GB of memory to give
-  the VM. A Mac mini is fine for a handful of concurrent meetings.
-- [Homebrew](https://brew.sh). `setup.sh` installs the rest with it: Colima (the Linux VM that
+  disk (the VM, the Vexa images, the bot image and the speech models; an external drive works, see
+  [Installing on an external drive](#installing-on-an-external-drive)) and 16 GB of memory or more.
+  The VM gets half the Mac's memory (up to 16 GB) and all but two cores. A Mac mini is fine for a
+  handful of concurrent meetings.
+- [Homebrew](https://brew.sh), installed with the command on its home page (it asks for your
+  password once). `setup.sh` installs the rest with it: Colima (the Linux VM that
   runs Docker), the docker CLI and compose plugin, Node 22, Python 3.12, git, make, jq.
 - An **Anthropic API key** for the notes (https://console.anthropic.com). Without one everything
   else works and the app shows transcripts only.
@@ -109,7 +112,7 @@ that silences the bot, speaker names on long turns); each is documented in
 About 45 minutes on a fast connection, most of it downloads and the bot image build.
 
 ```sh
-mkdir -p ~/notetaker && git clone https://github.com/<you>/meeting-notetaker.git ~/notetaker/app
+mkdir -p ~/notetaker && git clone https://github.com/netwalker0099/meeting-notetaker.git ~/notetaker/app
 cd ~/notetaker/app
 ./setup.sh
 ```
@@ -119,15 +122,17 @@ step: `./setup.sh vexa`):
 
 | Step | What it does | Asks you |
 |---|---|---|
+| `check` | Free disk space (stops below about 40 GB, with the external-drive hint) and the VM size it will use | |
 | `layout` | Creates `~/notetaker/{bin,etc,launchd,var,venv,src}` ([`tools/mac/README.md`](tools/mac/README.md)), links `app` to this checkout, installs the `notetaker` command | whether to link `/usr/local/bin/notetaker` (sudo) |
 | `tools` | `brew install` of the tools above | |
 | `secrets` | Generates the STT token and the Postgres password, writes `web/server/.env`, `web/db/.env` and `~/notetaker/etc/mac-stt.env` from their `.example` files | your Anthropic API key (or empty) |
 | `python` | The shim's venv (`parakeet-mlx`, `sherpa-onnx`), downloads the Parakeet model (about 1.2 GB) and the speaker model | |
 | `node` | `npm ci` in `web/server` and `web/client`, builds the client | |
-| `vm` | `colima start notetaker` (8 CPU, 16 GB, 100 GB; `VM_CPU`/`VM_MEMORY`/`VM_DISK` to change) | |
+| `vm` | `colima start notetaker` (all but two cores up to 8, half the memory up to 16 GB, 100 GB disk; `VM_CPU`/`VM_MEMORY`/`VM_DISK` to change); mounts `NOTETAKER_HOME` into the VM when it is outside your home folder | |
 | `vexa` | Clones Vexa at the pinned release commit, points it at the shim, `make up` (pulls the images), mints a scoped API key into `.vexa-api-key` | |
 | `bot` | Builds the patched bot image for arm64 inside the VM (`vexa-patches/build-arm64.sh all`, 5 to 10 minutes) and switches Vexa to it | |
 | `db` | Starts `notetaker-db` (Postgres 17 in the VM, loopback only) | |
+| `permissions` | External-drive installs only: lists the programs to give Full Disk Access before the daemons | |
 | `daemons` | Installs the launchd daemons so everything starts at boot | whether to install them (sudo) |
 | `status` | `notetaker status` and what to do next | |
 
@@ -147,6 +152,39 @@ card, run Vexa's own transcription unit (`deploy/transcription` in the Vexa repo
 CUDA) instead of the shim, build the bot with `vexa-patches/Dockerfile` (amd64, the first two
 patches) or `build-arm64.sh` with `DOCKER=docker`, and run the server with `npm start`. The
 `tools/mac` scripts and `setup.sh` are the only Mac-only parts.
+
+### Installing on an external drive
+
+Everything the install writes (the VM disk, images, models, Python environment, Vexa, logs and the
+npm/pip caches) lives under one folder, `NOTETAKER_HOME`. On a Mac with little free space, put that
+folder on an external drive (APFS, SSD preferred) and only Homebrew's tools, about 2 GB, stay on the
+internal disk:
+
+```sh
+mkdir -p /Volumes/<drive>/notetaker
+git clone https://github.com/netwalker0099/meeting-notetaker.git /Volumes/<drive>/notetaker/app
+cd /Volumes/<drive>/notetaker/app
+NOTETAKER_HOME=/Volumes/<drive>/notetaker ./setup.sh
+```
+
+Add `export NOTETAKER_HOME=/Volumes/<drive>/notetaker` to `~/.zshenv` so later runs and the
+`notetaker` command find it; setup also links `~/notetaker` to it. Turning Spotlight off for the drive
+(`sudo mdutil -i off /Volumes/<drive>`) keeps it from indexing the VM disk.
+
+macOS guards external drives, which brings three extra steps:
+
+1. **Prompts while installing.** macOS asks whether programs (ruby, docker, python...) may access files
+   on a removable volume. Allow each one. Installing over SSH, turn on *System Settings > General >
+   Sharing > Remote Login (i) > Allow full disk access for remote users* first, and nothing prompts.
+2. **Full Disk Access for the daemons.** A launchd daemon has no app to ask on its behalf, so each
+   program it runs needs Full Disk Access itself: `./setup.sh permissions` prints the exact list
+   (colima, limactl, docker, docker-compose, node, Python.app, /usr/bin/ssh, /bin/zsh). Add them in
+   *System Settings > Privacy & Security > Full Disk Access* with **+** (type `/` to paste a path).
+   Those Homebrew packages are pinned (`brew list --pinned`) because the permission is tied to the
+   versioned path; after upgrading one, add its new path.
+3. **The drive must be connected at boot.** The daemons' launchd logs go to
+   `~/Library/Logs/meeting-notetaker` (launchd cannot create files on the drive), everything else stays
+   on it; if the drive is missing, the daemons keep retrying until it is back.
 
 ## Joining a meeting and reading the notes
 
@@ -223,6 +261,11 @@ model; [`tools/mac-stt/README.md`](tools/mac-stt/README.md)). The bot's settings
 | Bot never leaves an empty Teams room | the bot log for `roster shows only the bot` | The image lacks `teams-empty-room`; rebuild. Otherwise `BOT_LEFT_ALONE_SEC` (default 180 s of silence) |
 | Server refuses to start | `notetaker logs server` | With `DATABASE_URL` set it waits for Postgres rather than run on stale files; with `AUTH_CLIENT_ID` set every other `AUTH_*` key must be present |
 | Nothing starts after a reboot | `notetaker status`, `~/notetaker/var/logs/start.log` | Daemons not installed: `sudo ~/notetaker/launchd/install-daemons.sh` |
+| `./setup.sh` says "not enough disk space" | the `check` step | Free space, or install on an external drive (above); `MIN_FREE_GB=0` skips the check |
+| `make up` / `docker pull` fails with `v0.13.4: not found` or `no matching manifest for linux/arm64` | `IMAGE_TAG` and `BROWSER_IMAGE` in `~/notetaker/vexa/deploy/compose/.env` | An older setup.sh: pull this repo and run `./setup.sh vexa` (it pins `v0.13.4-rc.2` and never pulls the locally built bot) |
+| Bot build: `path ".../core/meetings/modules/join" not found` | `colima ssh -p notetaker -- ls <that path>` | The VM cannot see `NOTETAKER_HOME` (an install outside your home folder): `./setup.sh vm` explains the mount to add |
+| External drive: daemons exit 78, nothing in their logs | `sudo log show --last 5m \| grep -i deny` | `xpcproxy deny file-write-create`: reinstall the daemons with this version (`sudo ~/notetaker/launchd/install-daemons.sh`) |
+| External drive: `colima status` hangs under launchd, the server logs "Operation not permitted" | `./setup.sh permissions` | A program without Full Disk Access; add every path it lists, then `sudo launchctl kickstart -k system/com.meeting-notetaker.colima` |
 | Docker commands see a different Docker | `echo $DOCKER_HOST` | Run `eval "$(notetaker env)"` first: everything uses the Colima socket, never `/var/run/docker.sock` |
 
 Logs: `notetaker logs server|stt|vexa|colima [-f]`, all under `~/notetaker/var/logs`.

@@ -123,11 +123,11 @@ cmd_logs() {
   case "$l" in
     com.meeting-notetaker.server)
       local latest; latest="$(ls -1t "$NOTETAKER_LOGS"/server-*.log 2>/dev/null | head -n 1)"
-      files="$latest $NOTETAKER_LOGS/$l.launchd.log" ;;
-    com.meeting-notetaker.mac-stt) files="$NOTETAKER_LOGS/mac-stt.log $NOTETAKER_LOGS/$l.launchd.log" ;;
-    com.meeting-notetaker.vexa) files="$NOTETAKER_LOGS/vexa-compose.log $NOTETAKER_LOGS/$l.launchd.log" ;;
-    com.meeting-notetaker.colima) files="$NOTETAKER_LOGS/start.log $NOTETAKER_LOGS/$l.launchd.log $LIMA_HOME/colima-notetaker/ha.stderr.log" ;;
-    com.meeting-notetaker.certbot-renew) files="$NOTETAKER_LOGS/$l.launchd.log $NOTETAKER_CERTBOT/logs/letsencrypt.log" ;;
+      files="$latest $NOTETAKER_LAUNCHD_LOGS/$l.launchd.log" ;;
+    com.meeting-notetaker.mac-stt) files="$NOTETAKER_LOGS/mac-stt.log $NOTETAKER_LAUNCHD_LOGS/$l.launchd.log" ;;
+    com.meeting-notetaker.vexa) files="$NOTETAKER_LOGS/vexa-compose.log $NOTETAKER_LAUNCHD_LOGS/$l.launchd.log" ;;
+    com.meeting-notetaker.colima) files="$NOTETAKER_LOGS/start.log $NOTETAKER_LAUNCHD_LOGS/$l.launchd.log $LIMA_HOME/colima-notetaker/ha.stderr.log" ;;
+    com.meeting-notetaker.certbot-renew) files="$NOTETAKER_LAUNCHD_LOGS/$l.launchd.log $NOTETAKER_CERTBOT/logs/letsencrypt.log" ;;
   esac
   local existing="" f
   for f in $files; do [ -f "$f" ] && existing="$existing $f"; done

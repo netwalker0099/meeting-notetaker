@@ -19,7 +19,7 @@
     <string>@NOTETAKER_HOME@/bin/colima-daemon.sh</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>@NOTETAKER_HOME@</string>
+  <string>@NOTETAKER_WORKDIR@</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key>
@@ -38,8 +38,8 @@
   <key>ProcessType</key>
   <string>Standard</string>
   <key>StandardOutPath</key>
-  <string>@NOTETAKER_HOME@/var/logs/com.meeting-notetaker.colima.launchd.log</string>
+  <string>@NOTETAKER_LAUNCHD_LOGS@/com.meeting-notetaker.colima.launchd.log</string>
   <key>StandardErrorPath</key>
-  <string>@NOTETAKER_HOME@/var/logs/com.meeting-notetaker.colima.launchd.log</string>
+  <string>@NOTETAKER_LAUNCHD_LOGS@/com.meeting-notetaker.colima.launchd.log</string>
 </dict>
 </plist>

@@ -22,6 +22,7 @@ them on every deploy, so the repository is the source.
   tools/bin                         optional self-contained tools (Homebrew's /opt/homebrew/bin is on the PATH too)
   venv/mac-stt, venv/certbot        Python environments (venvs are not relocatable)
   var/logs                          start.log, server-YYYYMMDD.log, mac-stt.log, vexa-compose.log, *.launchd.log
+                                    (*.launchd.log in ~/Library/Logs/meeting-notetaker on an external drive)
   var/colima                        COLIMA_HOME (the "notetaker" VM; Lima in var/colima/_lima)
   var/hf                            HF_HOME (Parakeet and Whisper models, a few GB)
   var/models                        the CAM++ speaker model
